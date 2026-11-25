@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>DB2LOOK 血缘分析平台</title>
-<link rel="stylesheet" href="css/app.css?v=20261125b">
+<link rel="stylesheet" href="css/app.css?v=20261125d">
 </head>
 <body>
 
@@ -15,7 +15,7 @@
   </div>
   <div class="spacer"></div>
   <div class="dataset-chip" id="datasetChip" style="display:none"></div>
-  <div class="version-chip" title="当前构建版本">v2026-11-25b · 左键无下钻</div>
+  <div class="version-chip" title="当前构建版本">v2026-11-25d · 连线就近命中</div>
   <button class="btn-ghost" id="btnSampleTop" style="display:none">示例数据</button>
   <button class="btn-ghost" id="btnUploadTop">上传 DB2LOOK</button>
 </header>
@@ -143,11 +143,12 @@
       </section>
 
       <section class="panel" id="panel-tablegraph">
-        <div class="panel-head"><b>表级血缘图</b><span class="note">左键仅可选中节点文字，双击不触发操作；<strong>右键</strong>打开操作菜单（查看对象 / 复制 / SQL）；滚轮缩放，拖拽平移</span></div>
+        <div class="panel-head"><b>表级血缘图</b><span class="note">节点：左键选中文字、右键菜单；<strong>连线</strong>：单击或右键查看关系详情；滚轮缩放，拖拽平移</span></div>
         <div class="graph-status" id="tableGraphStatus">—</div>
         <div class="graph-wrap">
           <div class="graph-box" id="tableGraphBox">
-            <div class="graph-hint">左键仅选中文本 · 操作请右键</div>
+            <div class="graph-hint">节点左键选中文本 · 右键菜单；连线单击查看关系</div>
+            <div class="edge-detail" id="tableEdgeDetail"></div>
             <div class="graph-tools">
               <button data-graph="table" data-act="out" title="放大">＋</button>
               <button data-graph="table" data-act="in" title="缩小">－</button>
@@ -161,11 +162,12 @@
       </section>
 
       <section class="panel" id="panel-fieldgraph">
-        <div class="panel-head"><b>字段级血缘图</b><span class="note">左键仅可选中节点文字，双击不触发操作；<strong>右键</strong>打开操作菜单（查看对象 / 复制 / 表达式）；滚轮缩放，拖拽平移</span></div>
+        <div class="panel-head"><b>字段级血缘图</b><span class="note">节点：左键选中文字、右键菜单；<strong>连线</strong>：单击或右键查看字段映射与表达式；滚轮缩放，拖拽平移</span></div>
         <div class="graph-status" id="fieldGraphStatus">—</div>
         <div class="graph-wrap">
           <div class="graph-box" id="fieldGraphBox">
-            <div class="graph-hint">左键仅选中文本 · 操作请右键</div>
+            <div class="graph-hint">节点左键选中文本 · 右键菜单；连线单击查看字段映射</div>
+            <div class="edge-detail" id="fieldEdgeDetail"></div>
             <div class="graph-tools">
               <button data-graph="field" data-act="out" title="放大">＋</button>
               <button data-graph="field" data-act="in" title="缩小">－</button>
@@ -227,7 +229,8 @@
   <div class="box"><div class="spinner"></div><div id="loadingText">正在解析 DB2LOOK…</div></div>
 </div>
 
-<script src="js/graph.js?v=20261125b"></script>
-<script src="js/app.js?v=20261125b"></script>
+<script src="js/graph.js?v=20261125d"></script>
+<script src="js/app.js?v=20261125d"></script>
 </body>
 </html>
+

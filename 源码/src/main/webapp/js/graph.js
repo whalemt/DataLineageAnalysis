@@ -62,8 +62,13 @@
       this.tx = 0;
       this.ty = 0;
       this.drag = null;
+      this.dragMoved = false;
       this.onNodeContext = null;
+      this.onEdgeClick = null;
+      this.onEdgeClear = null;
+      this.selectedEdge = -1;
       this.selectedId = '';
+      this.lastEdgePick = null;
       this.initSvg();
     }
 
@@ -103,7 +108,9 @@
 
       svg.addEventListener('mousedown', e => {
         if (e.target.closest('.node-card')) return;
+        if (e.target.closest('.edge-hit')) return;
         this.drag = { x: e.clientX, y: e.clientY, tx: this.tx, ty: this.ty };
+        this.dragMoved = false;
         svg.classList.add('dragging');
         e.preventDefault();
       });
@@ -111,6 +118,7 @@
         if (!this.drag) return;
         const dx = e.clientX - this.drag.x;
         const dy = e.clientY - this.drag.y;
+        if (Math.abs(dx) > 3 || Math.abs(dy) > 3) this.dragMoved = true;
         this.tx = this.drag.tx + dx;
         this.ty = this.drag.ty + dy;
         this.applyTransform();
@@ -120,8 +128,31 @@
         svg.classList.remove('dragging');
       });
 
-      // 图内禁用浏览器默认右键菜单，节点上的右键由业务菜单接管
-      svg.addEventListener('contextmenu', e => e.preventDefault());
+      // 图内禁用浏览器默认右键菜单；节点右键由节点自己接管，空白/连线右键用于查看关系
+      svg.addEventListener('contextmenu', e => {
+        e.preventDefault();
+        if (e.target.closest && e.target.closest('.node-card')) return;
+        const index = this.pickEdgeAt(e.clientX, e.clientY);
+        if (index >= 0) {
+          e.stopPropagation();
+          this.selectEdge(index, e);
+        }
+      }, true);
+
+      // 单击连线按最近中心线命中；空白处单击关闭连线详情，拖拽平移不触发
+      svg.addEventListener('click', e => {
+        if (this.dragMoved) {
+          this.dragMoved = false;
+          return;
+        }
+        if (e.target.closest('.node-card')) return;
+        const index = this.pickEdgeAt(e.clientX, e.clientY);
+        if (index >= 0) {
+          this.selectEdge(index, e);
+          return;
+        }
+        this.clearEdge();
+      });
 
       // 兜底：节点左键不允许触发任何业务逻辑，即使外部代码绑定了 click/dblclick
       ['click', 'dblclick'].forEach(type => {
@@ -136,13 +167,17 @@
       this.edges = (data.edges || []).slice();
       this.focusId = data.focus || '';
       this.visible = null;
+      if (this.selectedEdge >= 0 && this.onEdgeClear) this.onEdgeClear();
+      this.selectedEdge = -1;
+      this.selectedId = '';
+      this.lastEdgePick = null;
       this.render();
       setTimeout(() => this.fit(), 60);
     }
 
     setVisibleTypes(set) {
       this.visible = set;
-      this.edgeLayer.querySelectorAll('.edge').forEach(p => {
+      this.edgeLayer.querySelectorAll('.edge-path, .edge-hit').forEach(p => {
         const t = p.getAttribute('data-type');
         const on = !this.visible || this.visible.has(t);
         p.style.display = on ? '' : 'none';
@@ -287,7 +322,7 @@
       });
 
       // 边
-      this.edges.forEach(e => {
+      this.edges.forEach((e, edgeIndex) => {
         const a = nodeById.get(e.from);
         const b = nodeById.get(e.to);
         if (!a || !b) return;
@@ -326,17 +361,37 @@
           y1 += off; y2 += off;
           d = `M ${x1} ${y1} C ${x1 + dx} ${y1 + (y2 - y1) * 0.08}, ${x2 - dx} ${y2 - (y2 - y1) * 0.08}, ${x2} ${y2}`;
         }
+        const baseWidth = e.type === 'JOIN' || e.type === 'FILTER' ? 1.2 : 1.5;
         const p = el('path', {
-          d, stroke: color, 'stroke-width': e.type === 'JOIN' || e.type === 'FILTER' ? 1.2 : 1.5,
+          d, stroke: color, 'stroke-width': baseWidth,
           fill: 'none', 'marker-end': `url(#arrow-${e.type || 'DATA'})`, 'data-type': e.type || 'DATA',
-          'data-from': e.from, 'data-to': e.to
-        }, 'edge');
+          'data-from': e.from, 'data-to': e.to, 'data-edge-index': edgeIndex,
+          'data-base-width': baseWidth
+        }, 'edge edge-path');
         if (dash) p.setAttribute('stroke-dasharray', dash);
         p.style.opacity = 0.85;
-        const title = el('title');
-        title.textContent = `${e.from} → ${e.to} (${e.type}${e.expr ? ' · ' + e.expr : ''})`;
-        p.appendChild(title);
+        p.style.pointerEvents = 'none';
         this.edgeLayer.appendChild(p);
+
+        // 透明加粗命中路径，解决 1~2px 细线难以点中的问题
+        const hit = el('path', {
+          d, stroke: 'transparent', 'stroke-width': 9,
+          fill: 'none', 'data-type': e.type || 'DATA',
+          'data-from': e.from, 'data-to': e.to, 'data-edge-index': edgeIndex
+        }, 'edge-hit');
+        if (dash) hit.setAttribute('stroke-dasharray', dash);
+        hit.style.pointerEvents = 'stroke';
+        hit.style.cursor = 'pointer';
+        const title = el('title');
+        title.textContent = `${e.from} → ${e.to} (${e.type}${e.expr ? ' · ' + e.expr : ''}) · 单击或右键查看关系详情`;
+        hit.appendChild(title);
+        const hover = on => {
+          p.classList.toggle('edge-hover', on);
+          hit.classList.toggle('edge-hover', on);
+        };
+        hit.addEventListener('mouseenter', () => hover(true));
+        hit.addEventListener('mouseleave', () => hover(false));
+        this.edgeLayer.appendChild(hit);
       });
 
       // 节点
@@ -414,18 +469,93 @@
       this.applyTransform();
     }
 
+    // 收集点击点附近的所有连线，按中心线距离排序。
+    // 密集图谱里多条边可能交叉或重叠，不能只信 SVG 的命中顺序，否则会打开相邻边的详情。
+    edgeCandidatesAt(clientX, clientY) {
+      const hits = [...this.edgeLayer.querySelectorAll('.edge-hit')]
+        .filter(h => h.style.display !== 'none' && h.getClientRects().length);
+      const results = [];
+      hits.forEach(hit => {
+        try {
+          const p = this.svg.createSVGPoint();
+          p.x = clientX;
+          p.y = clientY;
+          const local = p.matrixTransform(hit.getScreenCTM().inverse());
+          const total = hit.getTotalLength();
+          if (!total) return;
+          const steps = Math.max(12, Math.min(96, Math.round(total / 4)));
+          let best = Infinity;
+          for (let i = 0; i <= steps; i++) {
+            const q = hit.getPointAtLength(total * i / steps);
+            const d = Math.hypot(q.x - local.x, q.y - local.y);
+            if (d < best) best = d;
+          }
+          if (best <= 7) {
+            results.push({ index: Number(hit.getAttribute('data-edge-index')), dist: best });
+          }
+        } catch (err) { /* 忽略单条边的几何异常 */ }
+      });
+      results.sort((a, b) => a.dist - b.dist || a.index - b.index);
+      return results;
+    }
+
+    // 返回命中的边下标；在完全重叠的交叉点再次点击时，循环切换到下一条候选边。
+    pickEdgeAt(clientX, clientY) {
+      const candidates = this.edgeCandidatesAt(clientX, clientY);
+      if (!candidates.length) {
+        this.lastEdgePick = null;
+        return -1;
+      }
+      let picked = candidates[0];
+      const last = this.lastEdgePick;
+      if (last && last.candidates.length > 1 && Math.hypot(clientX - last.x, clientY - last.y) < 4) {
+        const pos = last.candidates.findIndex(c => c.index === last.index);
+        const nextIndex = last.candidates[(pos + 1) % last.candidates.length].index;
+        picked = candidates.find(c => c.index === nextIndex) || picked;
+      }
+      this.lastEdgePick = { x: clientX, y: clientY, index: picked.index, candidates: candidates.slice(0, 6) };
+      return picked.index;
+    }
+
+    selectEdge(index, ev) {
+      if (!this.edges[index]) return;
+      this.selectedEdge = index;
+      this.edgeLayer.querySelectorAll('.edge-path').forEach(p => {
+        p.classList.toggle('edge-selected', Number(p.getAttribute('data-edge-index')) === index);
+      });
+      this.edgeLayer.querySelectorAll('.edge-hit').forEach(h => {
+        h.classList.toggle('edge-selected', Number(h.getAttribute('data-edge-index')) === index);
+      });
+      if (ev) ev.edgeOverlap = this.lastEdgePick ? this.lastEdgePick.candidates.length : 0;
+      if (this.onEdgeClick) this.onEdgeClick(this.edges[index], ev);
+    }
+
+    clearEdge(notify) {
+      this.selectedEdge = -1;
+      this.lastEdgePick = null;
+      this.edgeLayer.querySelectorAll('.edge-path, .edge-hit').forEach(p => {
+        p.classList.remove('edge-selected');
+      });
+      if (notify !== false && this.onEdgeClear) this.onEdgeClear();
+    }
+
     highlight(id) {
-      const edges = this.edgeLayer.querySelectorAll('.edge');
+      const edges = this.edgeLayer.querySelectorAll('.edge-path');
       const nodes = this.nodeLayer.querySelectorAll('.node-card');
       if (!id) {
-        edges.forEach(e => { e.style.opacity = 0.85; });
+        edges.forEach(e => {
+          e.style.opacity = 0.85;
+          const base = e.getAttribute('data-base-width') || 1.5;
+          e.setAttribute('stroke-width', base);
+        });
         nodes.forEach(n => { n.style.opacity = 1; });
         return;
       }
       edges.forEach(e => {
         const on = e.getAttribute('data-from') === id || e.getAttribute('data-to') === id;
         e.style.opacity = on ? 1 : 0.15;
-        if (on) e.setAttribute('stroke-width', 2.2);
+        const base = Number(e.getAttribute('data-base-width') || 1.5);
+        e.setAttribute('stroke-width', on ? Math.max(2.2, base) : base);
       });
       nodes.forEach(n => {
         n.style.opacity = n.getAttribute('data-id') === id ? 1 : 0.55;

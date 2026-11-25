@@ -42,6 +42,7 @@
     bindTabs();
     bindActions();
     bindNodeMenu();
+    bindEdgePanels();
     bindGraphTools();
     restorePrefs();
 
@@ -182,6 +183,7 @@
   function showNodeMenu(node, kind, ev) {
     const menu = getNodeMenu();
     if (!menu) return;
+    closeEdgeDetail(null, true);
     menu.innerHTML = '';
 
     const isField = kind === 'field';
@@ -276,6 +278,191 @@
     });
     window.addEventListener('resize', closeNodeMenu);
     window.addEventListener('scroll', closeNodeMenu, true);
+  }
+
+  // ------------------------------------------------------------ 连线关系详情
+
+  function edgePanel(kind) {
+    return $(kind === 'field' ? '#fieldEdgeDetail' : '#tableEdgeDetail');
+  }
+
+  function closeEdgeDetail(kind, clearGraph) {
+    const kinds = kind ? [kind] : ['table', 'field'];
+    kinds.forEach(k => {
+      const panel = edgePanel(k);
+      if (panel) {
+        panel.classList.remove('show');
+        panel.innerHTML = '';
+      }
+      if (clearGraph) {
+        const graph = k === 'field' ? state.fieldGraph : state.tableGraph;
+        if (graph && graph.selectedEdge >= 0) graph.clearEdge(false);
+      }
+    });
+  }
+
+  function splitFieldId(id) {
+    const i = String(id || '').lastIndexOf('#');
+    return i < 0 ? { table: String(id || ''), column: '' } :
+      { table: String(id).slice(0, i), column: String(id).slice(i + 1) };
+  }
+
+  function fieldDisplay(id) {
+    const f = splitFieldId(id);
+    return f.column ? f.table + '.' + f.column : f.table;
+  }
+
+  function edgeMeta(type) {
+    return EDGE_META[type] || { label: type || 'DATA', desc: '', color: '#8fa0bb' };
+  }
+
+  function sqlOf(name) {
+    const d = state.data;
+    if (!d) return '';
+    return (d.sql || []).filter(s => s.name === name && s.statement)
+      .map(s => s.statement).join('\n\n');
+  }
+
+  function fieldNodeById(id) {
+    const d = state.data;
+    return ((d && d.fieldGraph && d.fieldGraph.nodes) || []).find(n => n.id === id) || null;
+  }
+
+  function tableMappings(from, to) {
+    const fe = (state.data && state.data.fieldGraph && state.data.fieldGraph.edges) || [];
+    return fe.filter(e => {
+      const a = splitFieldId(e.from);
+      const b = splitFieldId(e.to);
+      return a.table === from && b.table === to;
+    });
+  }
+
+  function edgeMappingText(mappings) {
+    return mappings.map(e => {
+      const a = splitFieldId(e.from);
+      const b = splitFieldId(e.to);
+      return `${a.table}.${a.column} → ${b.table}.${b.column}` + (e.expr ? `  [${e.expr}]` : '');
+    }).join('\n');
+  }
+
+  function showEdgeDetail(edge, kind, ev) {
+    if (!edge) return;
+    closeNodeMenu();
+    closeEdgeDetail(kind, false);
+    const panel = edgePanel(kind);
+    if (!panel) return;
+
+    const d = state.data || {};
+    const isField = kind === 'field';
+    const meta = edgeMeta(edge.type);
+    const from = splitFieldId(edge.from);
+    const to = splitFieldId(edge.to);
+    const fromObj = isField ? from.table : edge.from;
+    const toObj = isField ? to.table : edge.to;
+    const fromNode = isField ? fieldNodeById(edge.from) :
+      ((d.tableGraph && d.tableGraph.nodes) || []).find(n => n.id === edge.from);
+    const toNode = isField ? fieldNodeById(edge.to) :
+      ((d.tableGraph && d.tableGraph.nodes) || []).find(n => n.id === edge.to);
+    const fromComment = fromNode ? (fromNode.columnComment || fromNode.comment || fromNode.tableComment || '') : '';
+    const toComment = toNode ? (toNode.columnComment || toNode.comment || toNode.tableComment || '') : '';
+    const mappings = isField ? [] : tableMappings(edge.from, edge.to);
+    const exprText = edge.expr || '';
+    const fromLabel = isField ? fieldDisplay(edge.from) : edge.from;
+    const toLabel = isField ? fieldDisplay(edge.to) : edge.to;
+    const relationLabel = [meta.label, edge.label].filter(Boolean).join(' · ');
+    const overlapCount = ev && ev.edgeOverlap ? Number(ev.edgeOverlap) : 0;
+    const targetSql = sqlOf(toObj);
+    const sourceSql = sqlOf(fromObj);
+    const summary = [
+      `${fromLabel} → ${toLabel}`,
+      `关系：${relationLabel || edge.type || 'DATA'}`,
+      edge.kind ? `对象类型：${edge.kind}` : '',
+      exprText ? `表达式：${exprText}` : '',
+      mappings.length ? `关联字段：\n${edgeMappingText(mappings)}` : ''
+    ].filter(Boolean).join('\n');
+
+    const mappingHtml = mappings.length
+      ? `<div class="edge-map-list">${mappings.map(e => {
+          const a = splitFieldId(e.from);
+          const b = splitFieldId(e.to);
+          return `<div class="edge-map-row"><span class="mono">${esc(a.column)}</span>` +
+            `<span class="arrow">→</span><span class="mono">${esc(b.column)}</span>` +
+            (e.expr ? `<span class="expr" title="${esc(e.expr)}">${esc(e.expr)}</span>` : '') +
+            `</div>`;
+        }).join('')}</div>`
+      : `<div class="edge-note">${isField ? '当前图中未解析到该字段的表达式。' :
+          '当前层级未解析到字段级映射，可能是外键、筛选条件或对象级依赖；可查看下方 SQL 证据确认实际关联。'}</div>`;
+
+    const sqlBlocks = [
+      targetSql ? `<details open><summary>目标对象：${esc(toObj)}</summary><pre class="edge-code">${esc(targetSql)}</pre></details>` : '',
+      sourceSql && sourceSql !== targetSql ? `<details><summary>来源对象：${esc(fromObj)}</summary><pre class="edge-code">${esc(sourceSql)}</pre></details>` : ''
+    ].join('');
+
+    panel.innerHTML =
+      `<div class="edge-detail-head">` +
+        `<div class="edge-detail-headline">` +
+          `<span style="flex:0 0 auto;width:8px;height:8px;border-radius:50%;margin-top:4px;background:${meta.color}"></span>` +
+          `<div class="edge-detail-title"><b>${esc(fromLabel)}</b> <span class="arrow">→</span> <b>${esc(toLabel)}</b></div>` +
+        `</div>` +
+        `<div class="edge-detail-sub">${esc(relationLabel || edge.type || 'DATA')}${edge.kind ? ' · ' + esc(edge.kind) : ''}</div>` +
+        `<button type="button" class="edge-detail-close" data-edge-act="close" title="关闭">×</button>` +
+      `</div>` +
+      `<div class="edge-detail-body">` +
+        (overlapCount > 1 ? `<div class="edge-note">此处有 ${overlapCount} 条连线重叠，再次点击同一位置可切换到下一条。</div>` : '') +
+        `<div class="edge-kv">` +
+          `<label>关系类型</label><b>${esc(relationLabel || edge.type || 'DATA')}</b>` +
+          `<label>数据方向</label><span>${esc(fromObj)} → ${esc(toObj)}</span>` +
+          (isField ? `<label>来源字段</label><span class="mono">${esc(from.column)}${fromComment ? ' · ' + esc(fromComment) : ''}</span>` +
+            `<label>目标字段</label><span class="mono">${esc(to.column)}${toComment ? ' · ' + esc(toComment) : ''}</span>` : '') +
+          (fromComment && !isField ? `<label>来源说明</label><span>${esc(fromComment)}</span>` : '') +
+          (toComment && !isField ? `<label>目标说明</label><span>${esc(toComment)}</span>` : '') +
+        `</div>` +
+        (isField
+          ? `<div class="edge-section"><div class="edge-section-title"><span>字段表达式</span>` +
+            (exprText ? `<button class="edge-copy-btn" data-edge-act="copy-expr">复制</button>` : '') +
+            `</div>` +
+            `<pre class="edge-code">${esc(exprText || '（当前图中未解析到表达式）')}</pre></div>`
+          : `<div class="edge-section"><div class="edge-section-title"><span>实际关联字段（${mappings.length}）</span>` +
+            (mappings.length ? `<button class="edge-copy-btn" data-edge-act="copy-mappings">复制</button>` : '') +
+            `</div>${mappingHtml}</div>`) +
+        `<div class="edge-section"><div class="edge-section-title"><span>SQL 证据</span>` +
+          (targetSql ? `<button class="edge-copy-btn" data-edge-act="copy-sql">复制目标 SQL</button>` : '') +
+          `</div>${sqlBlocks || '<div class="edge-note">当前数据集没有保留该关系的 SQL 原文。</div>'}</div>` +
+        `<div class="edge-actions">` +
+          (isField
+            ? `<button class="edge-action" data-edge-act="from-field">查看来源字段</button>` +
+              `<button class="edge-action" data-edge-act="to-field">查看目标字段</button>`
+            : `<button class="edge-action" data-edge-act="from-object">查看来源对象</button>` +
+              `<button class="edge-action" data-edge-act="to-object">查看目标对象</button>`) +
+          `<button class="edge-action" data-edge-act="copy-summary">复制关系摘要</button>` +
+        `</div>` +
+      `</div>`;
+
+    const actions = {
+      'close': () => closeEdgeDetail(kind, true),
+      'from-object': () => loadObject(fromObj, '', 'overview'),
+      'to-object': () => loadObject(toObj, '', 'overview'),
+      'from-field': () => loadObject(from.table, from.column, 'fieldgraph'),
+      'to-field': () => loadObject(to.table, to.column, 'fieldgraph'),
+      'copy-mappings': () => copyText(edgeMappingText(mappings), '关联字段已复制'),
+      'copy-expr': () => copyText(exprText || '（无表达式）', '表达式已复制'),
+      'copy-sql': () => copyText(targetSql || '（无 SQL 证据）', '目标 SQL 已复制'),
+      'copy-summary': () => copyText(summary, '关系摘要已复制')
+    };
+    panel.querySelectorAll('[data-edge-act]').forEach(btn => {
+      btn.addEventListener('click', e => {
+        e.stopPropagation();
+        const fn = actions[btn.getAttribute('data-edge-act')];
+        if (fn) fn();
+      });
+    });
+    panel.classList.add('show');
+  }
+
+  function bindEdgePanels() {
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape') closeEdgeDetail(null, true);
+    });
   }
 
   function downloadUrl(params) {
@@ -599,6 +786,8 @@
     if (!state.tableGraph) {
       state.tableGraph = new LineageGraph($('#tableGraphBox'), { kind: 'table' });
       state.tableGraph.onNodeContext = (n, ev) => showNodeMenu(n, 'table', ev);
+      state.tableGraph.onEdgeClick = (e, ev) => showEdgeDetail(e, 'table', ev);
+      state.tableGraph.onEdgeClear = () => closeEdgeDetail('table', false);
     }
   }
 
@@ -657,6 +846,8 @@
     if (!state.fieldGraph) {
       state.fieldGraph = new LineageGraph($('#fieldGraphBox'), { kind: 'field' });
       state.fieldGraph.onNodeContext = (n, ev) => showNodeMenu(n, 'field', ev);
+      state.fieldGraph.onEdgeClick = (e, ev) => showEdgeDetail(e, 'field', ev);
+      state.fieldGraph.onEdgeClear = () => closeEdgeDetail('field', false);
     }
   }
 
@@ -935,6 +1126,8 @@
     document.querySelectorAll('.tab').forEach(btn => {
       btn.addEventListener('click', () => {
         const tab = btn.getAttribute('data-tab');
+        closeNodeMenu();
+        closeEdgeDetail(null, true);
         state.tab = tab;
         document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b === btn));
         document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + tab));

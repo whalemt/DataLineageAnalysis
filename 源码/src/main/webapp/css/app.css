@@ -481,7 +481,211 @@ button { font-family: inherit; }
 
 .graph-box svg.dragging { cursor: grabbing; }
 
-.node-card { cursor: default; }
+.node-card {
+  cursor: default;
+}
+
+.edge-hit { pointer-events: stroke; }
+
+.edge-path.edge-hover {
+  stroke-width: 3.4 !important;
+  opacity: 1 !important;
+  filter: drop-shadow(0 0 3px rgba(47, 107, 255, .35));
+}
+
+.edge-path.edge-selected {
+  stroke: #2f6bff !important;
+  stroke-width: 3.8 !important;
+  opacity: 1 !important;
+  filter: drop-shadow(0 0 4px rgba(47, 107, 255, .5));
+}
+
+.edge-detail {
+  position: absolute;
+  top: 54px;
+  right: 12px;
+  z-index: 6;
+  display: none;
+  width: 390px;
+  max-width: calc(100% - 24px);
+  max-height: calc(100% - 110px);
+  overflow: auto;
+  background: rgba(255, 255, 255, .97);
+  border: 1px solid #d8e2f2;
+  border-radius: 12px;
+  box-shadow: 0 14px 36px rgba(21, 40, 74, .18);
+  backdrop-filter: blur(8px);
+}
+
+.edge-detail.show { display: block; animation: menuIn .12s ease-out; }
+
+.edge-detail-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 10px 12px 9px;
+  border-bottom: 1px solid #e8eef8;
+  background: rgba(255, 255, 255, .98);
+}
+
+.edge-detail-headline {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding-right: 28px;
+}
+
+.edge-detail-title {
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #13233d;
+  word-break: break-all;
+}
+
+.edge-detail-sub {
+  margin-top: 5px;
+  padding-right: 28px;
+  color: #73839d;
+  font-size: 11px;
+  line-height: 1.5;
+  word-break: break-all;
+}
+
+.edge-detail-close {
+  position: absolute;
+  top: 6px;
+  right: 7px;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: #71819a;
+  cursor: pointer;
+  font-size: 18px;
+  line-height: 1;
+}
+
+.edge-detail-close:hover { background: #eef3ff; color: #2f6bff; }
+
+.edge-detail-body { padding: 10px 12px 12px; }
+
+.edge-kv {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  gap: 5px 9px;
+  margin-bottom: 10px;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.edge-kv label { color: #8493aa; }
+.edge-kv b, .edge-kv span { color: #223651; word-break: break-all; }
+
+.edge-section {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid #edf2fa;
+}
+
+.edge-section-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  color: #4b5f7d;
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.edge-copy-btn {
+  border: 0;
+  border-radius: 5px;
+  background: #eef4ff;
+  color: #2f5fd0;
+  padding: 2px 7px;
+  cursor: pointer;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.edge-copy-btn:hover { background: #dfeaff; }
+
+.edge-map-list {
+  display: grid;
+  gap: 4px;
+  max-height: 126px;
+  overflow: auto;
+}
+
+.edge-map-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  background: #f7f9fe;
+  border: 1px solid #edf2fa;
+  font-size: 10.8px;
+  line-height: 1.35;
+}
+
+.edge-map-row .mono { color: #17325c; }
+.edge-map-row .arrow { color: #8b99ae; }
+.edge-map-row .expr {
+  flex: 1;
+  min-width: 0;
+  color: #6c7d95;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.edge-note {
+  padding: 7px 8px;
+  border-radius: 7px;
+  background: #f7f9fe;
+  color: #7b8aa2;
+  font-size: 10.8px;
+  line-height: 1.55;
+}
+
+.edge-code {
+  margin: 0;
+  max-height: 132px;
+  overflow: auto;
+  padding: 8px 9px;
+  border-radius: 7px;
+  background: #0f1b2d;
+  color: #d7e2f2;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 10.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.edge-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.edge-action {
+  border: 1px solid #dbe5f3;
+  border-radius: 6px;
+  background: #fff;
+  color: #36506f;
+  padding: 5px 8px;
+  cursor: pointer;
+  font-size: 10.8px;
+}
+
+.edge-action:hover { border-color: #9fbdf2; background: #f2f7ff; color: #2f5fd0; }
+
 
 .node-card text {
   cursor: text;
@@ -856,7 +1060,7 @@ table.grid tr:hover td { background: #fbfcff; }
 }
 
 @media print {
-  .topbar, .searchcard, .chips, .tabs, .focuscard .acts, .graph-tools, .graph-side, .toast, .loading { display: none !important; }
+  .topbar, .searchcard, .chips, .tabs, .focuscard .acts, .graph-tools, .graph-side, .toast, .loading, .edge-detail { display: none !important; }
   body { background: #fff; }
   .wrap { max-width: none; padding: 0; }
   .panels { border: 0; box-shadow: none; }
