@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DB2LOOK 血缘分析平台</title>
+<link rel="stylesheet" href="css/app.css?v=20261125b">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="mark">DB</div>
+    <div>DB2LOOK 血缘分析<small>Lineage Explorer</small></div>
+  </div>
+  <div class="spacer"></div>
+  <div class="dataset-chip" id="datasetChip" style="display:none"></div>
+  <div class="version-chip" title="当前构建版本">v2026-11-25b · 左键无下钻</div>
+  <button class="btn-ghost" id="btnSampleTop" style="display:none">示例数据</button>
+  <button class="btn-ghost" id="btnUploadTop">上传 DB2LOOK</button>
+</header>
+
+<div class="wrap">
+
+  <!-- 上传首页 -->
+  <section id="uploadView">
+    <div class="hero">
+      <h1>输入 <em>DB2LOOK</em>，输出表级与字段级数据血缘</h1>
+      <p>上传 <span class="mono">db2look -d &lt;DB&gt; -e -o xxx.sql</span> 导出的 DDL 文件，自动解析建表、主键外键、视图、MQT、CTAS 与存储过程中的 SQL，生成可交互的血缘图，支持按表、字段、存储过程、视图检索与上下游影响分析。</p>
+    </div>
+
+    <div class="dropzone" id="dropzone">
+      <div class="ico">↑</div>
+      <h3>拖拽 DB2LOOK 文件到这里，或点击选择</h3>
+      <p>支持 .sql / .txt / .db2look，UTF-8 与 GBK/GB18030 自动识别，单文件最大 200MB</p>
+      <button class="btn primary lg" id="btnChoose">选择文件</button>
+      <button class="btn lg" id="btnSample">加载示例</button>
+      <input type="file" id="fileInput" accept=".sql,.txt,.db2look,.ddl" style="display:none">
+    </div>
+
+    <div class="feature-grid">
+      <div class="feature"><b><span class="dot"></span>表级血缘</b><span>视图 / MQT / CTAS / INSERT SELECT / 外键，自动生成上下游层级图，支持深度与方向控制。</span></div>
+      <div class="feature"><b><span class="dot" style="background:#0f9d7a"></span>字段级血缘</b><span>解析 SELECT 列表、别名、表达式与聚合函数，逐字段映射来源，支持字段级上下游追溯。</span></div>
+      <div class="feature"><b><span class="dot" style="background:#d98324"></span>影响分析</b><span>选中任意表或字段，查看 N 层下游影响对象、全部使用位置与原始 SQL 证据。</span></div>
+      <div class="feature"><b><span class="dot" style="background:#d94848"></span>可部署交付</b>纯 WAR 包部署到 Tomcat，无需数据库与外部依赖，解析结果按会话隔离。</div>
+    </div>
+  </section>
+
+  <!-- 工作区 -->
+  <section id="workspace" style="display:none">
+
+    <div class="searchcard">
+      <div class="typebox">
+        <select id="searchType">
+          <option value="all">全部</option>
+          <option value="table">表</option>
+          <option value="field">字段</option>
+          <option value="procedure">存储过程</option>
+          <option value="view">视图</option>
+        </select>
+      </div>
+      <div class="searchinput">
+        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="7" stroke="#6b7a94" stroke-width="2" fill="none"/><path d="M20 20l-4-4" stroke="#6b7a94" stroke-width="2"/></svg>
+        <input id="searchInput" placeholder="输入表 / 字段 / 存储过程 / 视图，支持中文名或英文名" autocomplete="off" spellcheck="false">
+      </div>
+      <select class="mini-select" id="depthSelect" title="血缘深度">
+        <option value="3">3 层</option>
+        <option value="5">5 层</option>
+        <option value="10" selected>10 层</option>
+        <option value="15">15 层</option>
+        <option value="20">20 层</option>
+      </select>
+      <select class="mini-select" id="dirSelect" title="方向">
+        <option value="both" selected>上下游</option>
+        <option value="up">上游</option>
+        <option value="down">下游</option>
+      </select>
+      <button class="btn primary" id="btnAnalyze">分析</button>
+      <div class="suggest" id="suggest"></div>
+    </div>
+
+    <div class="statgrid">
+      <div class="stat"><label>字段覆盖率</label><b id="stCoverage">—</b><span>当前快照</span></div>
+      <div class="stat"><label>字段总数</label><b id="stColumns">—</b><span>全部对象</span></div>
+      <div class="stat"><label>血缘边数</label><b id="stEdges">—</b><span>表级 + 字段级</span></div>
+      <div class="stat"><label>对象总数</label><b id="stObjects">—</b><span>表 / 视图 / 过程</span></div>
+      <div class="stat"><label>影响记录</label><b id="stImpact">—</b><span>上下游对象</span></div>
+    </div>
+
+    <div class="focuscard">
+      <div class="title">
+        <span class="tbadge" id="focusType">TABLE</span>
+        <div>
+          <h2 id="focusName" title="右键复制对象信息">—</h2>
+          <div class="meta">
+            <span id="focusComment">—</span>
+            <span id="focusExtra"></span>
+            <span class="right-hint">右键复制对象信息</span>
+          </div>
+        </div>
+      </div>
+      <div class="acts">
+        <button class="btn mini" id="btnCopyName">复制全名</button>
+        <button class="btn mini" id="btnCopyLink">复制链接</button>
+        <button class="btn mini" id="btnSaveView">保存视图</button>
+        <button class="btn mini" id="btnFav">收藏</button>
+        <button class="btn mini" id="btnCopySummary">复制</button>
+        <button class="btn mini" data-export="table-csv">CSV</button>
+        <button class="btn mini" data-export="table-md">Markdown</button>
+        <button class="btn mini" data-export="table-mermaid">Mermaid</button>
+        <button class="btn mini" id="btnPdf">导出 PDF</button>
+        <button class="btn mini" data-export="table-xls">导出表血缘 Excel</button>
+        <button class="btn mini" data-export="field-xls">字段级血缘 Excel</button>
+      </div>
+    </div>
+
+    <div class="chips" id="chips"></div>
+
+    <div class="tabs" id="tabs">
+      <button class="tab active" data-tab="overview">对象概览</button>
+      <button class="tab" data-tab="tablegraph">表级血缘图</button>
+      <button class="tab" data-tab="fieldgraph">字段级血缘图</button>
+      <button class="tab" data-tab="columns">字段明细<span class="badge" id="tabColCount">0</span></button>
+      <button class="tab" data-tab="usage">全部使用位置<span class="badge" id="tabUsageCount">0</span></button>
+      <button class="tab" data-tab="sql">SQL 证据</button>
+      <button class="tab" data-tab="impact">影响范围</button>
+      <button class="tab" data-tab="report">解析报告</button>
+    </div>
+
+    <div class="panels">
+      <section class="panel active" id="panel-overview">
+        <div class="panel-head"><b>对象概览</b><span class="note" id="overviewNote"></span></div>
+        <div class="overview-grid">
+          <div class="kv-card">
+            <h4>对象属性</h4>
+            <div class="kv-list" id="objectProps"></div>
+          </div>
+          <div class="kv-card">
+            <h4>直连关系 <span class="small" id="relCount"></span></h4>
+            <div class="mini-list" id="neighborList"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-tablegraph">
+        <div class="panel-head"><b>表级血缘图</b><span class="note">左键仅可选中节点文字，双击不触发操作；<strong>右键</strong>打开操作菜单（查看对象 / 复制 / SQL）；滚轮缩放，拖拽平移</span></div>
+        <div class="graph-status" id="tableGraphStatus">—</div>
+        <div class="graph-wrap">
+          <div class="graph-box" id="tableGraphBox">
+            <div class="graph-hint">左键仅选中文本 · 操作请右键</div>
+            <div class="graph-tools">
+              <button data-graph="table" data-act="out" title="放大">＋</button>
+              <button data-graph="table" data-act="in" title="缩小">－</button>
+              <button class="fit" data-graph="table" data-act="orient" title="切换横/纵布局">横/纵</button>
+              <button class="fit" data-graph="table" data-act="fit">适配</button>
+            </div>
+            <div class="zoom-label" id="tableZoom">100%</div>
+          </div>
+          <aside class="graph-side" id="tableLegend"></aside>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-fieldgraph">
+        <div class="panel-head"><b>字段级血缘图</b><span class="note">左键仅可选中节点文字，双击不触发操作；<strong>右键</strong>打开操作菜单（查看对象 / 复制 / 表达式）；滚轮缩放，拖拽平移</span></div>
+        <div class="graph-status" id="fieldGraphStatus">—</div>
+        <div class="graph-wrap">
+          <div class="graph-box" id="fieldGraphBox">
+            <div class="graph-hint">左键仅选中文本 · 操作请右键</div>
+            <div class="graph-tools">
+              <button data-graph="field" data-act="out" title="放大">＋</button>
+              <button data-graph="field" data-act="in" title="缩小">－</button>
+              <button class="fit" data-graph="field" data-act="orient" title="切换横/纵布局">横/纵</button>
+              <button class="fit" data-graph="field" data-act="fit">适配</button>
+            </div>
+            <div class="zoom-label" id="fieldZoom">100%</div>
+          </div>
+          <aside class="graph-side" id="fieldLegend"></aside>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-columns">
+        <div class="panel-head"><b>字段明细</b><span class="note">点击“字段血缘”可切换到字段级视图</span></div>
+        <div style="max-height:620px;overflow:auto">
+          <table class="grid" id="columnsTable">
+            <thead><tr><th>#</th><th>字段</th><th>类型</th><th>主键</th><th>中文名 / 注释</th><th>上游来源</th><th>下游去向</th><th>表达式</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-usage">
+        <div class="panel-head"><b>全部使用位置</b><span class="note">直接引用当前对象的视图、外键、MQT 与存储过程</span></div>
+        <div class="usage-list" id="usageList"></div>
+      </section>
+
+      <section class="panel" id="panel-sql">
+        <div class="panel-head"><b>SQL 证据</b><span class="note">解析所依据的原始 DDL / 视图语句</span></div>
+        <div id="sqlList"></div>
+      </section>
+
+      <section class="panel" id="panel-impact">
+        <div class="panel-head"><b>影响范围</b><span class="note">按层级展开上下游对象，点击可切换焦点</span></div>
+        <div class="impact-grid">
+          <div class="impact-card">
+            <div class="h"><b>下游影响</b><span id="impactDownCount"></span></div>
+            <div class="impact-list" id="impactDown"></div>
+          </div>
+          <div class="impact-card">
+            <div class="h"><b>上游来源</b><span id="impactUpCount"></span></div>
+            <div class="impact-list" id="impactUp"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" id="panel-report">
+        <div class="panel-head"><b>解析报告</b><span class="note">本次 DB2LOOK 的解析口径与告警</span></div>
+        <div id="reportBody"></div>
+      </section>
+    </div>
+  </section>
+</div>
+
+<div class="toast" id="toast"></div>
+<div class="node-menu" id="nodeMenu"></div>
+
+<div class="loading" id="loading">
+  <div class="box"><div class="spinner"></div><div id="loadingText">正在解析 DB2LOOK…</div></div>
+</div>
+
+<script src="js/graph.js?v=20261125b"></script>
+<script src="js/app.js?v=20261125b"></script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+# 本地构建、测试与临时产物
+_build_test/
+_tomcat_test/
+sample.rich.db2look.sql
+db2look-lineage-src.zip
+
+# 源码目录下的编译产物
+源码/out/
+源码/build/
+源码/dist/

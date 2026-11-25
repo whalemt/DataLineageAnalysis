@@ -1,0 +1,567 @@
+-- ============================================================
+-- 示例 DB2LOOK（贷款资产 / 风险监控主题，增强版）
+-- 生成命令示例：db2look -d SAMPLE -e -o sample.db2look.sql
+-- 链路：ODS -> DWD -> DWS -> ADM -> ADS（最深 6 层）
+-- ============================================================
+
+-- ------------------------------------------------------------
+-- ODS：源系统落地层（6 张表）
+-- ------------------------------------------------------------
+CREATE TABLE "ODS"."ODS_LN_LOAN_ACCT" (
+  "ACCT_NO"        VARCHAR(32) NOT NULL,
+  "CUST_NO"        VARCHAR(32),
+  "PROD_CD"        VARCHAR(8),
+  "BRANCH_NO"      VARCHAR(8),
+  "LOAN_AMT"       DECIMAL(18,2),
+  "BALANCE"        DECIMAL(18,2),
+  "LOAN_DATE"      DATE,
+  "MATURITY_DATE"  DATE,
+  "ACCT_STATUS"    CHAR(1),
+  "OVERDUE_DAYS"   INTEGER,
+  "OPEN_ORG"       VARCHAR(8),
+  "DATA_DT"        DATE,
+  CONSTRAINT "PK_ODS_LN_LOAN_ACCT" PRIMARY KEY ("ACCT_NO")
+)
+ORGANIZE BY ROW;
+
+CREATE TABLE "ODS"."ODS_LN_LOAN_TXN" (
+  "TXN_SEQ"     BIGINT NOT NULL,
+  "ACCT_NO"     VARCHAR(32) NOT NULL,
+  "TXN_DATE"    DATE,
+  "TXN_AMT"     DECIMAL(18,2),
+  "TXN_TYPE"    CHAR(2),
+  "CHANNEL_CD"  VARCHAR(8),
+  "REMARK"      VARCHAR(200),
+  "DATA_DT"     DATE,
+  PRIMARY KEY ("TXN_SEQ")
+);
+
+CREATE TABLE "ODS"."ODS_LN_CUST_INFO" (
+  "CUST_NO"      VARCHAR(32) NOT NULL,
+  "CUST_NAME"    VARCHAR(100),
+  "ID_TYPE"      CHAR(1),
+  "ID_NO"        VARCHAR(32),
+  "MOBILE"       VARCHAR(20),
+  "CUST_LEVEL"   CHAR(1),
+  "INDUSTRY_CD"  VARCHAR(8),
+  "RISK_SCORE"   DECIMAL(5,2),
+  "DATA_DT"      DATE,
+  PRIMARY KEY ("CUST_NO")
+);
+
+CREATE TABLE "ODS"."ODS_LN_COLLATERAL" (
+  "COLLATERAL_ID"    VARCHAR(32) NOT NULL,
+  "ACCT_NO"          VARCHAR(32),
+  "COLLATERAL_TYPE"  VARCHAR(8),
+  "EVAL_VAL"         DECIMAL(18,2),
+  "EVAL_DATE"        DATE,
+  "OWNER_NAME"       VARCHAR(100),
+  "STATUS"           CHAR(1),
+  "DATA_DT"          DATE,
+  PRIMARY KEY ("COLLATERAL_ID")
+);
+
+CREATE TABLE "ODS"."ODS_LN_PRODUCT" (
+  "PROD_CD"     VARCHAR(8) NOT NULL,
+  "PROD_NAME"   VARCHAR(100),
+  "PROD_CAT"    VARCHAR(8),
+  "RISK_LEVEL"  CHAR(1),
+  "RATE"        DECIMAL(8,4),
+  "DATA_DT"     DATE,
+  PRIMARY KEY ("PROD_CD")
+);
+
+CREATE TABLE "ODS"."ODS_LN_BRANCH" (
+  "BRANCH_NO"   VARCHAR(8) NOT NULL,
+  "BRANCH_NAME" VARCHAR(100),
+  "REGION_CD"   VARCHAR(8),
+  "BRANCH_LEVEL" CHAR(1),
+  "DATA_DT"     DATE,
+  PRIMARY KEY ("BRANCH_NO")
+);
+
+-- ------------------------------------------------------------
+-- DWD：明细层（7 张表，含外键）
+-- ------------------------------------------------------------
+CREATE TABLE "DWD"."DWD_LN_LOAN_ACCT_DTL" (
+  "ACCT_NO"       VARCHAR(32) NOT NULL,
+  "CUST_NO"       VARCHAR(32),
+  "PROD_CD"       VARCHAR(8),
+  "BRANCH_NO"     VARCHAR(8),
+  "LOAN_AMT"      DECIMAL(20,2),
+  "LOAN_BAL"      DECIMAL(20,2),
+  "LOAN_DATE"     DATE,
+  "MATURITY_DATE" DATE,
+  "ACCT_STATUS"   CHAR(1),
+  "OVERDUE_DAYS"  INTEGER,
+  "ETL_DATE"      DATE,
+  PRIMARY KEY ("ACCT_NO")
+);
+
+CREATE TABLE "DWD"."DWD_LN_LOAN_TXN_DTL" (
+  "TXN_SEQ"     BIGINT NOT NULL,
+  "ACCT_NO"     VARCHAR(32),
+  "TXN_DATE"    DATE,
+  "TXN_AMT"     DECIMAL(20,2),
+  "TXN_TYPE"    CHAR(2),
+  "CHANNEL_CD"  VARCHAR(8),
+  "ETL_DATE"    DATE,
+  PRIMARY KEY ("TXN_SEQ")
+);
+
+CREATE TABLE "DWD"."DWD_LN_CUST_DTL" (
+  "CUST_NO"      VARCHAR(32) NOT NULL,
+  "CUST_NAME"    VARCHAR(100),
+  "CUST_LEVEL"   CHAR(1),
+  "INDUSTRY_CD"  VARCHAR(8),
+  "RISK_SCORE"   DECIMAL(5,2),
+  "ID_TYPE"      CHAR(1),
+  "MOBILE"       VARCHAR(20),
+  "ETL_DATE"     DATE,
+  PRIMARY KEY ("CUST_NO")
+);
+
+CREATE TABLE "DWD"."DWD_LN_COLLATERAL_DTL" (
+  "COLLATERAL_ID"    VARCHAR(32) NOT NULL,
+  "ACCT_NO"          VARCHAR(32),
+  "COLLATERAL_TYPE"  VARCHAR(8),
+  "EVAL_VAL"         DECIMAL(20,2),
+  "EVAL_DATE"        DATE,
+  "STATUS"           CHAR(1),
+  "ETL_DATE"         DATE,
+  PRIMARY KEY ("COLLATERAL_ID")
+);
+
+CREATE TABLE "DWD"."DWD_LN_ASSET_LEDGER_DTL" (
+  "ASSET_ID"      VARCHAR(64) NOT NULL,
+  "ACCT_NO"       VARCHAR(32),
+  "COLLATERAL_ID" VARCHAR(32),
+  "ASSET_TYPE"    VARCHAR(8),
+  "BOOK_BAL"      DECIMAL(20,2),
+  "MARKET_VAL"    DECIMAL(20,2),
+  "RISK_WGT"      DECIMAL(10,4),
+  "DATA_DT"       DATE,
+  "SRC_SYS"       VARCHAR(8),
+  PRIMARY KEY ("ASSET_ID")
+);
+
+CREATE TABLE "DWD"."DWD_LN_PRODUCT_DTL" (
+  "PROD_CD"     VARCHAR(8) NOT NULL,
+  "PROD_NAME"   VARCHAR(100),
+  "PROD_CAT"    VARCHAR(8),
+  "RISK_LEVEL"  CHAR(1),
+  "RATE"        DECIMAL(8,4),
+  "ETL_DATE"    DATE,
+  PRIMARY KEY ("PROD_CD")
+);
+
+CREATE TABLE "DWD"."DWD_LN_BRANCH_DTL" (
+  "BRANCH_NO"    VARCHAR(8) NOT NULL,
+  "BRANCH_NAME"  VARCHAR(100),
+  "REGION_CD"    VARCHAR(8),
+  "BRANCH_LEVEL" CHAR(1),
+  "ETL_DATE"     DATE,
+  PRIMARY KEY ("BRANCH_NO")
+);
+
+-- DWD 外键：把源系统与明细层串起来
+ALTER TABLE "DWD"."DWD_LN_LOAN_ACCT_DTL"
+  ADD CONSTRAINT "FK_ACCT_ODS_ACCT" FOREIGN KEY ("ACCT_NO") REFERENCES "ODS"."ODS_LN_LOAN_ACCT" ("ACCT_NO");
+ALTER TABLE "DWD"."DWD_LN_LOAN_ACCT_DTL"
+  ADD CONSTRAINT "FK_ACCT_ODS_CUST" FOREIGN KEY ("CUST_NO") REFERENCES "ODS"."ODS_LN_CUST_INFO" ("CUST_NO");
+ALTER TABLE "DWD"."DWD_LN_LOAN_ACCT_DTL"
+  ADD CONSTRAINT "FK_ACCT_ODS_PROD" FOREIGN KEY ("PROD_CD") REFERENCES "ODS"."ODS_LN_PRODUCT" ("PROD_CD");
+ALTER TABLE "DWD"."DWD_LN_LOAN_ACCT_DTL"
+  ADD CONSTRAINT "FK_ACCT_ODS_BRANCH" FOREIGN KEY ("BRANCH_NO") REFERENCES "ODS"."ODS_LN_BRANCH" ("BRANCH_NO");
+
+ALTER TABLE "DWD"."DWD_LN_LOAN_TXN_DTL"
+  ADD CONSTRAINT "FK_TXN_ODS_TXN" FOREIGN KEY ("TXN_SEQ") REFERENCES "ODS"."ODS_LN_LOAN_TXN" ("TXN_SEQ");
+ALTER TABLE "DWD"."DWD_LN_LOAN_TXN_DTL"
+  ADD CONSTRAINT "FK_TXN_ODS_ACCT" FOREIGN KEY ("ACCT_NO") REFERENCES "ODS"."ODS_LN_LOAN_ACCT" ("ACCT_NO");
+
+ALTER TABLE "DWD"."DWD_LN_CUST_DTL"
+  ADD CONSTRAINT "FK_CUST_ODS_CUST" FOREIGN KEY ("CUST_NO") REFERENCES "ODS"."ODS_LN_CUST_INFO" ("CUST_NO");
+
+ALTER TABLE "DWD"."DWD_LN_COLLATERAL_DTL"
+  ADD CONSTRAINT "FK_COLL_ODS_COLL" FOREIGN KEY ("COLLATERAL_ID") REFERENCES "ODS"."ODS_LN_COLLATERAL" ("COLLATERAL_ID");
+ALTER TABLE "DWD"."DWD_LN_COLLATERAL_DTL"
+  ADD CONSTRAINT "FK_COLL_ODS_ACCT" FOREIGN KEY ("ACCT_NO") REFERENCES "ODS"."ODS_LN_LOAN_ACCT" ("ACCT_NO");
+
+ALTER TABLE "DWD"."DWD_LN_ASSET_LEDGER_DTL"
+  ADD CONSTRAINT "FK_ASSET_DWD_ACCT" FOREIGN KEY ("ACCT_NO") REFERENCES "DWD"."DWD_LN_LOAN_ACCT_DTL" ("ACCT_NO");
+ALTER TABLE "DWD"."DWD_LN_ASSET_LEDGER_DTL"
+  ADD CONSTRAINT "FK_ASSET_DWD_COLL" FOREIGN KEY ("COLLATERAL_ID") REFERENCES "DWD"."DWD_LN_COLLATERAL_DTL" ("COLLATERAL_ID");
+
+ALTER TABLE "DWD"."DWD_LN_PRODUCT_DTL"
+  ADD CONSTRAINT "FK_PROD_ODS_PROD" FOREIGN KEY ("PROD_CD") REFERENCES "ODS"."ODS_LN_PRODUCT" ("PROD_CD");
+
+ALTER TABLE "DWD"."DWD_LN_BRANCH_DTL"
+  ADD CONSTRAINT "FK_BRANCH_ODS_BRANCH" FOREIGN KEY ("BRANCH_NO") REFERENCES "ODS"."ODS_LN_BRANCH" ("BRANCH_NO");
+
+-- ------------------------------------------------------------
+-- DWS：汇总层 / MQT（5 个）
+-- ------------------------------------------------------------
+CREATE TABLE "DWS"."DWS_LN_ASSET_DAILY" AS (
+  SELECT
+      A."DATA_DT"                                  AS "DATA_DT",
+      A."ACCT_NO"                                  AS "ACCT_NO",
+      B."CUST_NO"                                  AS "CUST_NO",
+      B."PROD_CD"                                  AS "PROD_CD",
+      B."BRANCH_NO"                                AS "BRANCH_NO",
+      SUM(A."BOOK_BAL")                            AS "TOTAL_BOOK_BAL",
+      SUM(A."MARKET_VAL")                          AS "TOTAL_MARKET_VAL",
+      SUM(A."BOOK_BAL" * A."RISK_WGT")             AS "RISK_EXPOSURE",
+      COUNT(DISTINCT A."ASSET_ID")                 AS "ASSET_CNT",
+      MAX(B."LOAN_BAL")                            AS "LOAN_BAL"
+  FROM "DWD"."DWD_LN_ASSET_LEDGER_DTL" A
+  JOIN "DWD"."DWD_LN_LOAN_ACCT_DTL" B ON A."ACCT_NO" = B."ACCT_NO"
+  WHERE A."DATA_DT" = CURRENT_DATE
+    AND B."ACCT_STATUS" = '1'
+  GROUP BY A."DATA_DT", A."ACCT_NO", B."CUST_NO", B."PROD_CD", B."BRANCH_NO"
+) DATA INITIALLY DEFERRED REFRESH DEFERRED;
+
+CREATE TABLE "DWS"."DWS_LN_BAL_DAILY" AS (
+  SELECT
+      B."ETL_DATE"                                  AS "DATA_DT",
+      B."PROD_CD"                                   AS "PROD_CD",
+      B."BRANCH_NO"                                 AS "BRANCH_NO",
+      COUNT(DISTINCT B."ACCT_NO")                   AS "ACCT_CNT",
+      SUM(B."LOAN_BAL")                             AS "TOTAL_LOAN_BAL",
+      AVG(B."LOAN_BAL")                             AS "AVG_LOAN_BAL",
+      SUM(CASE WHEN B."OVERDUE_DAYS" > 0
+               THEN B."LOAN_BAL" ELSE 0 END)         AS "OVERDUE_AMT"
+  FROM "DWD"."DWD_LN_LOAN_ACCT_DTL" B
+  WHERE B."ACCT_STATUS" = '1'
+  GROUP BY B."ETL_DATE", B."PROD_CD", B."BRANCH_NO"
+) DATA INITIALLY DEFERRED REFRESH DEFERRED;
+
+CREATE TABLE "DWS"."DWS_LN_TXN_FLOW_DAILY" AS (
+  SELECT
+      T."ETL_DATE"                                  AS "DATA_DT",
+      T."ACCT_NO"                                   AS "ACCT_NO",
+      COUNT(*)                                      AS "TXN_CNT",
+      SUM(T."TXN_AMT")                              AS "TXN_AMT_SUM",
+      MAX(T."TXN_DATE")                             AS "LAST_TXN_DATE",
+      COUNT(DISTINCT T."CHANNEL_CD")                AS "CHANNEL_CNT"
+  FROM "DWD"."DWD_LN_LOAN_TXN_DTL" T
+  JOIN "DWD"."DWD_LN_LOAN_ACCT_DTL" A ON T."ACCT_NO" = A."ACCT_NO"
+  WHERE T."TXN_TYPE" IN ('01', '02')
+    AND A."ACCT_STATUS" = '1'
+  GROUP BY T."ETL_DATE", T."ACCT_NO"
+) DATA INITIALLY DEFERRED REFRESH DEFERRED;
+
+CREATE TABLE "DWS"."DWS_LN_CUST_RISK_DAILY" AS (
+  SELECT
+      C."ETL_DATE"                                  AS "DATA_DT",
+      C."CUST_NO"                                   AS "CUST_NO",
+      C."CUST_LEVEL"                                AS "CUST_LEVEL",
+      SUM(A."LOAN_BAL")                             AS "TOTAL_LOAN_BAL",
+      SUM(A."LOAN_BAL" * C."RISK_SCORE" / 100)      AS "TOTAL_RISK_EXPOSURE",
+      COUNT(DISTINCT A."ACCT_NO")                   AS "ACCT_CNT",
+      MAX(A."OVERDUE_DAYS")                         AS "MAX_OVERDUE_DAYS"
+  FROM "DWD"."DWD_LN_CUST_DTL" C
+  JOIN "DWD"."DWD_LN_LOAN_ACCT_DTL" A ON C."CUST_NO" = A."CUST_NO"
+  WHERE A."ACCT_STATUS" = '1'
+  GROUP BY C."ETL_DATE", C."CUST_NO", C."CUST_LEVEL"
+  HAVING MAX(A."OVERDUE_DAYS") >= 0
+) DATA INITIALLY DEFERRED REFRESH DEFERRED;
+
+CREATE TABLE "DWS"."DWS_LN_COLLATERAL_COVERAGE" AS (
+  SELECT
+      L."ETL_DATE"                                  AS "DATA_DT",
+      L."ACCT_NO"                                   AS "ACCT_NO",
+      COUNT(DISTINCT C."COLLATERAL_ID")             AS "COLLATERAL_CNT",
+      SUM(C."EVAL_VAL")                             AS "TOTAL_EVAL_VAL",
+      SUM(L."LOAN_BAL")                             AS "LOAN_BAL",
+      CASE WHEN SUM(L."LOAN_BAL") = 0 THEN 0
+           ELSE SUM(C."EVAL_VAL") / SUM(L."LOAN_BAL") END AS "COVER_RATIO"
+  FROM "DWD"."DWD_LN_LOAN_ACCT_DTL" L
+  JOIN "DWD"."DWD_LN_COLLATERAL_DTL" C ON L."ACCT_NO" = C."ACCT_NO"
+  GROUP BY L."ETL_DATE", L."ACCT_NO"
+) DATA INITIALLY DEFERRED REFRESH DEFERRED;
+
+-- ------------------------------------------------------------
+-- ADM：应用明细层（6 个视图）
+-- ------------------------------------------------------------
+CREATE VIEW "ADM"."ADM_LN_LOAN_ACCT_INFO" (
+  "ACCT_NO", "CUST_NO", "CUST_NAME", "PROD_CD", "BRANCH_NO",
+  "LOAN_BAL", "ACCT_STATUS", "OVERDUE_DAYS", "RISK_EXPOSURE", "COVER_RATIO"
+) AS
+SELECT
+    D."ACCT_NO",
+    D."CUST_NO",
+    C."CUST_NAME",
+    D."PROD_CD",
+    D."BRANCH_NO",
+    D."LOAN_BAL",
+    D."ACCT_STATUS",
+    D."OVERDUE_DAYS",
+    COALESCE(S."RISK_EXPOSURE", 0),
+    COALESCE(V."COVER_RATIO", 0)
+FROM "DWD"."DWD_LN_LOAN_ACCT_DTL" D
+LEFT JOIN "DWD"."DWD_LN_CUST_DTL" C ON D."CUST_NO" = C."CUST_NO"
+LEFT JOIN "DWS"."DWS_LN_ASSET_DAILY" S ON D."ACCT_NO" = S."ACCT_NO"
+LEFT JOIN "DWS"."DWS_LN_COLLATERAL_COVERAGE" V ON D."ACCT_NO" = V."ACCT_NO"
+WHERE D."ACCT_STATUS" <> '9';
+
+CREATE VIEW "ADM"."ADM_LN_ACCT_TXN_SUM" AS
+SELECT
+    X."ACCT_NO"                        AS "ACCT_NO",
+    X."TXN_CNT"                        AS "TXN_CNT",
+    X."TXN_AMT_SUM"                    AS "TXN_AMT_SUM",
+    X."LAST_TXN_DATE"                  AS "LAST_TXN_DATE",
+    X."CHANNEL_CNT"                    AS "CHANNEL_CNT",
+    A."LOAN_BAL"                       AS "LOAN_BAL"
+FROM "DWS"."DWS_LN_TXN_FLOW_DAILY" X
+JOIN "DWD"."DWD_LN_LOAN_ACCT_DTL" A ON X."ACCT_NO" = A."ACCT_NO";
+
+CREATE VIEW "ADM"."ADM_LN_CUST_PROFILE" AS
+SELECT
+    C."CUST_NO"                        AS "CUST_NO",
+    C."CUST_NAME"                     AS "CUST_NAME",
+    C."CUST_LEVEL"                    AS "CUST_LEVEL",
+    C."INDUSTRY_CD"                   AS "INDUSTRY_CD",
+    C."RISK_SCORE"                    AS "RISK_SCORE",
+    COALESCE(R."TOTAL_LOAN_BAL", 0)    AS "TOTAL_LOAN_BAL",
+    COALESCE(R."TOTAL_RISK_EXPOSURE", 0) AS "TOTAL_RISK_EXPOSURE",
+    COALESCE(R."ACCT_CNT", 0)         AS "ACCT_CNT"
+FROM "DWD"."DWD_LN_CUST_DTL" C
+LEFT JOIN "DWS"."DWS_LN_CUST_RISK_DAILY" R ON C."CUST_NO" = R."CUST_NO";
+
+CREATE VIEW "ADM"."ADM_LN_COLLATERAL_VIEW" (
+  "ACCT_NO", "COLLATERAL_CNT", "TOTAL_EVAL_VAL", "LOAN_BAL", "COVER_RATIO", "COLLATERAL_TYPE"
+) AS
+SELECT
+    V."ACCT_NO",
+    V."COLLATERAL_CNT",
+    V."TOTAL_EVAL_VAL",
+    V."LOAN_BAL",
+    V."COVER_RATIO",
+    MAX(C."COLLATERAL_TYPE")
+FROM "DWS"."DWS_LN_COLLATERAL_COVERAGE" V
+JOIN "DWD"."DWD_LN_COLLATERAL_DTL" C ON V."ACCT_NO" = C."ACCT_NO"
+LEFT JOIN "DWD"."DWD_LN_LOAN_ACCT_DTL" A ON V."ACCT_NO" = A."ACCT_NO"
+GROUP BY V."ACCT_NO", V."COLLATERAL_CNT", V."TOTAL_EVAL_VAL", V."LOAN_BAL", V."COVER_RATIO";
+
+CREATE VIEW "ADM"."ADM_LN_PRODUCT_SUMMARY" AS
+SELECT
+    P."PROD_CD"                        AS "PROD_CD",
+    P."PROD_NAME"                      AS "PROD_NAME",
+    P."PROD_CAT"                       AS "PROD_CAT",
+    P."RISK_LEVEL"                     AS "RISK_LEVEL",
+    COUNT(DISTINCT S."ACCT_NO")        AS "ACCT_CNT",
+    SUM(S."LOAN_BAL")                  AS "TOTAL_LOAN_BAL",
+    SUM(S."TOTAL_BOOK_BAL")            AS "TOTAL_BOOK_BAL",
+    SUM(S."RISK_EXPOSURE")             AS "RISK_EXPOSURE"
+FROM "DWD"."DWD_LN_PRODUCT_DTL" P
+LEFT JOIN "DWS"."DWS_LN_ASSET_DAILY" S ON P."PROD_CD" = S."PROD_CD"
+GROUP BY P."PROD_CD", P."PROD_NAME", P."PROD_CAT", P."RISK_LEVEL";
+
+CREATE VIEW "ADM"."ADM_LN_BRANCH_PERF" AS
+SELECT
+    B."BRANCH_NO"                      AS "BRANCH_NO",
+    B."BRANCH_NAME"                    AS "BRANCH_NAME",
+    B."REGION_CD"                      AS "REGION_CD",
+    COALESCE(SUM(K."ACCT_CNT"), 0)     AS "ACCT_CNT",
+    COALESCE(SUM(K."TOTAL_LOAN_BAL"), 0) AS "TOTAL_LOAN_BAL",
+    COALESCE(SUM(K."OVERDUE_AMT"), 0)  AS "OVERDUE_AMT"
+FROM "DWD"."DWD_LN_BRANCH_DTL" B
+LEFT JOIN "DWS"."DWS_LN_BAL_DAILY" K ON B."BRANCH_NO" = K."BRANCH_NO"
+GROUP BY B."BRANCH_NO", B."BRANCH_NAME", B."REGION_CD";
+
+-- ------------------------------------------------------------
+-- ADS：应用服务层（5 个视图）
+-- ------------------------------------------------------------
+CREATE VIEW "ADS"."ADS_LN_ASSET_MONITOR" AS
+SELECT
+    I."ACCT_NO"                        AS "ACCT_NO",
+    I."CUST_NO"                        AS "CUST_NO",
+    I."CUST_NAME"                     AS "CUST_NAME",
+    I."PROD_CD"                        AS "PROD_CD",
+    I."BRANCH_NO"                     AS "BRANCH_NO",
+    I."LOAN_BAL"                       AS "LOAN_BAL",
+    I."RISK_EXPOSURE"                  AS "RISK_EXPOSURE",
+    I."COVER_RATIO"                    AS "COVER_RATIO",
+    X."TXN_CNT"                        AS "TXN_CNT",
+    X."LAST_TXN_DATE"                  AS "LAST_TXN_DATE",
+    V."COLLATERAL_CNT"                 AS "COLLATERAL_CNT"
+FROM "ADM"."ADM_LN_LOAN_ACCT_INFO" I
+JOIN "ADM"."ADM_LN_ACCT_TXN_SUM" X ON I."ACCT_NO" = X."ACCT_NO"
+LEFT JOIN "ADM"."ADM_LN_COLLATERAL_VIEW" V ON I."ACCT_NO" = V."ACCT_NO";
+
+CREATE VIEW "ADS"."ADS_LN_RISK_DASHBOARD" AS
+SELECT
+    P."PROD_CD"                        AS "PROD_CD",
+    P."PROD_NAME"                      AS "PROD_NAME",
+    COUNT(*)                           AS "ACCT_CNT",
+    SUM(M."LOAN_BAL")                  AS "TOTAL_LOAN_BAL",
+    SUM(M."RISK_EXPOSURE")             AS "TOTAL_RISK_EXPOSURE",
+    SUM(CASE WHEN M."COVER_RATIO" < 0.8 THEN 1 ELSE 0 END) AS "UNDER_COVER_CNT"
+FROM "ADS"."ADS_LN_ASSET_MONITOR" M
+JOIN "ADM"."ADM_LN_PRODUCT_SUMMARY" P ON M."PROD_CD" = P."PROD_CD"
+GROUP BY P."PROD_CD", P."PROD_NAME";
+
+CREATE VIEW "ADS"."ADS_LN_EARLY_WARNING" AS
+SELECT
+    M."ACCT_NO"                        AS "ACCT_NO",
+    C."CUST_NO"                        AS "CUST_NO",
+    C."CUST_LEVEL"                     AS "CUST_LEVEL",
+    M."OVERDUE_DAYS"                   AS "OVERDUE_DAYS",
+    M."COVER_RATIO"                    AS "COVER_RATIO",
+    M."RISK_EXPOSURE"                  AS "RISK_EXPOSURE",
+    CASE WHEN M."COVER_RATIO" < 0.8 OR M."RISK_EXPOSURE" > 1000000
+         THEN 'HIGH' ELSE 'NORMAL' END AS "RISK_FLAG"
+FROM "ADS"."ADS_LN_ASSET_MONITOR" M
+JOIN "ADM"."ADM_LN_CUST_PROFILE" C ON M."CUST_NO" = C."CUST_NO"
+LEFT JOIN "ADM"."ADM_LN_COLLATERAL_VIEW" V ON M."ACCT_NO" = V."ACCT_NO";
+
+CREATE VIEW "ADS"."ADS_LN_REG_REPORT" (
+  "ITEM_TYPE", "ITEM_CD", "ITEM_NAME", "AMT", "CNT", "RISK_FLAG"
+) AS
+SELECT
+    'RISK',
+    D."PROD_CD",
+    D."PROD_NAME",
+    D."TOTAL_LOAN_BAL",
+    D."ACCT_CNT",
+    CASE WHEN D."UNDER_COVER_CNT" > 0 THEN 'HIGH' ELSE 'LOW' END
+FROM "ADS"."ADS_LN_RISK_DASHBOARD" D
+UNION ALL
+SELECT
+    'WARN',
+    E."ACCT_NO",
+    E."CUST_NO",
+    E."RISK_EXPOSURE",
+    1,
+    E."RISK_FLAG"
+FROM "ADS"."ADS_LN_EARLY_WARNING" E
+WHERE E."RISK_FLAG" = 'HIGH';
+
+CREATE VIEW "ADS"."ADS_LN_BRANCH_RANK" AS
+SELECT
+    B."BRANCH_NO"                      AS "BRANCH_NO",
+    B."BRANCH_NAME"                    AS "BRANCH_NAME",
+    B."REGION_CD"                      AS "REGION_CD",
+    B."ACCT_CNT"                       AS "ACCT_CNT",
+    B."TOTAL_LOAN_BAL"                 AS "TOTAL_LOAN_BAL",
+    B."OVERDUE_AMT"                    AS "OVERDUE_AMT",
+    CASE WHEN B."TOTAL_LOAN_BAL" = 0 THEN 'N/A'
+         WHEN B."OVERDUE_AMT" / B."TOTAL_LOAN_BAL" > 0.05 THEN 'D'
+         WHEN B."OVERDUE_AMT" / B."TOTAL_LOAN_BAL" > 0.02 THEN 'C'
+         ELSE 'A' END                  AS "BRANCH_GRADE"
+FROM "ADM"."ADM_LN_BRANCH_PERF" B;
+
+-- ------------------------------------------------------------
+-- 存储过程：3 个，覆盖 DWS 刷新与月末快照
+-- ------------------------------------------------------------
+CREATE PROCEDURE "ADM"."SP_LN_ASSET_REFRESH" (IN P_DATA_DT DATE)
+LANGUAGE SQL
+BEGIN
+  INSERT INTO "DWS"."DWS_LN_ASSET_DAILY"
+    SELECT
+        A."DATA_DT",
+        A."ACCT_NO",
+        B."CUST_NO",
+        B."PROD_CD",
+        B."BRANCH_NO",
+        SUM(A."BOOK_BAL"),
+        SUM(A."MARKET_VAL"),
+        SUM(A."BOOK_BAL" * A."RISK_WGT"),
+        COUNT(DISTINCT A."ASSET_ID"),
+        MAX(B."LOAN_BAL")
+    FROM "DWD"."DWD_LN_ASSET_LEDGER_DTL" A
+    JOIN "DWD"."DWD_LN_LOAN_ACCT_DTL" B ON A."ACCT_NO" = B."ACCT_NO"
+    WHERE A."DATA_DT" = P_DATA_DT;
+END;
+
+CREATE PROCEDURE "ADM"."SP_LN_MONTH_END_SNAPSHOT" (IN P_DATA_DT DATE)
+LANGUAGE SQL
+BEGIN
+  INSERT INTO "DWS"."DWS_LN_CUST_RISK_DAILY"
+    SELECT
+        C."ETL_DATE",
+        C."CUST_NO",
+        C."CUST_LEVEL",
+        SUM(A."LOAN_BAL"),
+        SUM(A."LOAN_BAL" * C."RISK_SCORE" / 100),
+        COUNT(DISTINCT A."ACCT_NO"),
+        MAX(A."OVERDUE_DAYS")
+    FROM "DWD"."DWD_LN_CUST_DTL" C
+    JOIN "DWD"."DWD_LN_LOAN_ACCT_DTL" A ON C."CUST_NO" = A."CUST_NO"
+    WHERE A."ACCT_STATUS" = '1'
+    GROUP BY C."ETL_DATE", C."CUST_NO", C."CUST_LEVEL";
+
+  INSERT INTO "DWS"."DWS_LN_COLLATERAL_COVERAGE"
+    SELECT
+        L."ETL_DATE",
+        L."ACCT_NO",
+        COUNT(DISTINCT C."COLLATERAL_ID"),
+        SUM(C."EVAL_VAL"),
+        SUM(L."LOAN_BAL"),
+        CASE WHEN SUM(L."LOAN_BAL") = 0 THEN 0
+             ELSE SUM(C."EVAL_VAL") / SUM(L."LOAN_BAL") END
+    FROM "DWD"."DWD_LN_LOAN_ACCT_DTL" L
+    JOIN "DWD"."DWD_LN_COLLATERAL_DTL" C ON L."ACCT_NO" = C."ACCT_NO"
+    GROUP BY L."ETL_DATE", L."ACCT_NO";
+END;
+
+CREATE PROCEDURE "ADM"."SP_LN_TXN_FLOW_REFRESH" (IN P_DATA_DT DATE)
+LANGUAGE SQL
+BEGIN
+  INSERT INTO "DWS"."DWS_LN_TXN_FLOW_DAILY"
+    SELECT
+        T."ETL_DATE",
+        T."ACCT_NO",
+        COUNT(*),
+        SUM(T."TXN_AMT"),
+        MAX(T."TXN_DATE"),
+        COUNT(DISTINCT T."CHANNEL_CD")
+    FROM "DWD"."DWD_LN_LOAN_TXN_DTL" T
+    JOIN "DWD"."DWD_LN_LOAN_ACCT_DTL" A ON T."ACCT_NO" = A."ACCT_NO"
+    WHERE T."TXN_TYPE" IN ('01', '02')
+      AND A."ACCT_STATUS" = '1'
+    GROUP BY T."ETL_DATE", T."ACCT_NO";
+END;
+
+-- ------------------------------------------------------------
+-- 注释：让搜索和中文名展示更完整
+-- ------------------------------------------------------------
+COMMENT ON TABLE "ODS"."ODS_LN_LOAN_ACCT" IS '贷款账户主表（ODS）';
+COMMENT ON TABLE "ODS"."ODS_LN_LOAN_TXN" IS '贷款放款与还款流水';
+COMMENT ON TABLE "ODS"."ODS_LN_CUST_INFO" IS '客户基础信息';
+COMMENT ON TABLE "ODS"."ODS_LN_COLLATERAL" IS '抵质押物信息';
+COMMENT ON TABLE "ODS"."ODS_LN_PRODUCT" IS '贷款产品维表';
+COMMENT ON TABLE "ODS"."ODS_LN_BRANCH" IS '机构网点维表';
+
+COMMENT ON TABLE "DWD"."DWD_LN_LOAN_ACCT_DTL" IS '贷款账户明细（DWD）';
+COMMENT ON TABLE "DWD"."DWD_LN_LOAN_TXN_DTL" IS '贷款交易明细（DWD）';
+COMMENT ON TABLE "DWD"."DWD_LN_CUST_DTL" IS '客户明细（DWD）';
+COMMENT ON TABLE "DWD"."DWD_LN_COLLATERAL_DTL" IS '抵质押物明细（DWD）';
+COMMENT ON TABLE "DWD"."DWD_LN_ASSET_LEDGER_DTL" IS '资产台账明细（DWD）';
+COMMENT ON TABLE "DWD"."DWD_LN_PRODUCT_DTL" IS '产品明细（DWD）';
+COMMENT ON TABLE "DWD"."DWD_LN_BRANCH_DTL" IS '机构明细（DWD）';
+
+COMMENT ON TABLE "DWS"."DWS_LN_ASSET_DAILY" IS '资产日汇总（DWS）';
+COMMENT ON TABLE "DWS"."DWS_LN_BAL_DAILY" IS '贷款余额日汇总（DWS）';
+COMMENT ON TABLE "DWS"."DWS_LN_TXN_FLOW_DAILY" IS '交易流水日汇总（DWS）';
+COMMENT ON TABLE "DWS"."DWS_LN_CUST_RISK_DAILY" IS '客户风险日汇总（DWS）';
+COMMENT ON TABLE "DWS"."DWS_LN_COLLATERAL_COVERAGE" IS '押品覆盖率汇总（DWS）';
+
+COMMENT ON TABLE "ADM"."ADM_LN_LOAN_ACCT_INFO" IS '普惠贷款账户信息（ADM）';
+COMMENT ON TABLE "ADM"."ADM_LN_ACCT_TXN_SUM" IS '贷款账户交易汇总（ADM）';
+COMMENT ON TABLE "ADM"."ADM_LN_CUST_PROFILE" IS '客户画像（ADM）';
+COMMENT ON TABLE "ADM"."ADM_LN_COLLATERAL_VIEW" IS '押品覆盖视图（ADM）';
+COMMENT ON TABLE "ADM"."ADM_LN_PRODUCT_SUMMARY" IS '产品汇总（ADM）';
+COMMENT ON TABLE "ADM"."ADM_LN_BRANCH_PERF" IS '机构绩效（ADM）';
+
+COMMENT ON TABLE "ADS"."ADS_LN_ASSET_MONITOR" IS '资产监控视图（ADS）';
+COMMENT ON TABLE "ADS"."ADS_LN_RISK_DASHBOARD" IS '风险看板（ADS）';
+COMMENT ON TABLE "ADS"."ADS_LN_EARLY_WARNING" IS '风险预警清单（ADS）';
+COMMENT ON TABLE "ADS"."ADS_LN_REG_REPORT" IS '监管报送宽表（ADS）';
+COMMENT ON TABLE "ADS"."ADS_LN_BRANCH_RANK" IS '机构风险排名（ADS）';
+
+COMMENT ON COLUMN "DWD"."DWD_LN_ASSET_LEDGER_DTL"."ASSET_ID" IS '资产编号';
+COMMENT ON COLUMN "DWD"."DWD_LN_ASSET_LEDGER_DTL"."BOOK_BAL" IS '账面余额';
+COMMENT ON COLUMN "DWD"."DWD_LN_ASSET_LEDGER_DTL"."RISK_WGT" IS '风险权重';
+COMMENT ON COLUMN "ADM"."ADM_LN_LOAN_ACCT_INFO"."CUST_NAME" IS '客户名称';
+COMMENT ON COLUMN "ADS"."ADS_LN_EARLY_WARNING"."RISK_FLAG" IS '风险标识';

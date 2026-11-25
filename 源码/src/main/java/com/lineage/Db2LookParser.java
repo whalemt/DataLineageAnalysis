@@ -1,0 +1,1002 @@
+package com.lineage;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * DB2LOOK 解析器：建表语句、主键/外键、注释、视图 / MQT / CTAS、INSERT ... SELECT、存储过程。
+ * 产出表级血缘 + 字段级血缘（列映射、筛选条件、关联条件）。
+ */
+public final class Db2LookParser {
+
+    private static final Set<String> JOIN_WORDS = new java.util.HashSet<>(java.util.Arrays.asList(
+            "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL"));
+
+    private static final Set<String> SELECT_END_WORDS = new java.util.HashSet<>(java.util.Arrays.asList(
+            "WHERE", "GROUP", "HAVING", "ORDER", "FETCH", "QUALIFY", "WITH", "UNION", "EXCEPT", "INTERSECT", "LIMIT"));
+
+    private final String sql;
+    private final Model.Dataset ds;
+
+    public Db2LookParser(String sql, Model.Dataset ds) {
+        this.sql = sql;
+        this.ds = ds;
+    }
+
+    public void parse() {
+        List<int[]> spans = Sql.splitStatements(sql);
+        for (int[] span : spans) {
+            String text = Sql.trimSql(sql, span[0], span[1]);
+            if (text.isEmpty()) continue;
+            ds.statementCount++;
+            List<Sql.Token> tokens = Sql.lex(sql, span[0], span[1]);
+            if (tokens.isEmpty()) continue;
+            try {
+                parseStatement(tokens, text, span[0]);
+            } catch (RuntimeException ex) {
+                ds.warnings.add("语句解析异常（已跳过）：" + ex.getMessage());
+            }
+        }
+        ds.sqlText = sql;
+    }
+
+    private void parseStatement(List<Sql.Token> t, String text, int offset) {
+        Sql.Token first = t.get(0);
+        if (first.isWord("CREATE")) {
+            int k = 1;
+            boolean materialized = false;
+            while (k < t.size() && k < 10) {
+                Sql.Token tk = t.get(k);
+                if (tk.isWord("MATERIALIZED")) { materialized = true; k++; continue; }
+                if (tk.isWord("TABLE") || tk.isWord("VIEW") || tk.isWord("PROCEDURE") || tk.isWord("FUNCTION")) break;
+                if (tk.isWord("INDEX") || tk.isWord("SEQUENCE") || tk.isWord("TRIGGER") || tk.isWord("SCHEMA")
+                        || tk.isWord("DATABASE") || tk.isWord("TABLESPACE") || tk.isWord("BUFFERPOOL")) return;
+                if (tk.isWord("UNIQUE")) { k++; continue; }
+                if (tk.isWord("GLOBAL") || tk.isWord("TEMPORARY") || tk.isWord("VOLATILE") || tk.isWord("OR") || tk.isWord("REPLACE")) { k++; continue; }
+                k++;
+            }
+            if (k >= t.size()) return;
+            Sql.Token kind = t.get(k);
+            if (kind.isWord("TABLE")) {
+                parseCreateTable(t, k, text, materialized);
+            } else if (kind.isWord("VIEW")) {
+                parseCreateView(t, k, text);
+            } else if (kind.isWord("PROCEDURE") || kind.isWord("FUNCTION")) {
+                parseRoutine(t, k, text, kind.up);
+            }
+            return;
+        }
+        if (first.isWord("ALTER") && t.size() > 2 && t.get(1).isWord("TABLE")) {
+            parseAlterTable(t, 2, text);
+            return;
+        }
+        if (first.isWord("COMMENT") && t.size() > 2 && t.get(1).isWord("ON")) {
+            parseComment(t, 2);
+            return;
+        }
+        if (first.isWord("INSERT") && t.size() > 2 && t.get(1).isWord("INTO")) {
+            parseInsert(t, 2, text);
+        }
+    }
+
+    // ---------------------------------------------------------------- CREATE TABLE
+
+    private void parseCreateTable(List<Sql.Token> t, int kw, String text, boolean materialized) {
+        Object[] nameObj = Sql.readName(t, kw + 1);
+        if (nameObj == null) return;
+        String display = (String) nameObj[0];
+        int next = (Integer) nameObj[1];
+
+        Model.Table tab = ds.table(display);
+        int idx = ds.statementCount - 1;
+        if (tab == null) {
+            tab = new Model.Table(display);
+            ds.register(tab);
+        }
+        tab.sql = text;
+        tab.statementIndex = idx;
+        if (materialized) tab.type = "MQT";
+
+        int open = -1;
+        for (int i = next; i < t.size(); i++) {
+            Sql.Token tk = t.get(i);
+            if (tk.isPunct("(")) { open = i; break; }
+            if (tk.isWord("AS") || tk.isWord("LIKE")) break;
+        }
+        if (open >= 0) {
+            int close = Sql.findMatch(t, open);
+            boolean isCtas = false;
+            for (int i = close + 1; i < t.size(); i++) {
+                if (t.get(i).isWord("AS")) { isCtas = true; break; }
+            }
+            if (!isCtas) {
+                parseColumnDefs(tab, t, open + 1, close);
+                return;
+            }
+            // CTAS / MQT：括号里是查询
+            int selIdx = -1;
+            for (int i = open + 1; i < close; i++) if (t.get(i).isWord("SELECT")) { selIdx = i; break; }
+            if (selIdx >= 0) {
+                Sel sel = parseSelect(t, selIdx, close);
+                if (!materialized && tab.type.equals("TABLE")) tab.type = "MQT".equals(tab.type) ? tab.type : "TABLE";
+                if (containsRefresh(t, close + 1, t.size())) tab.type = "MQT";
+                applySelect(tab, sel, text, "MQT");
+            }
+            return;
+        }
+
+        // CREATE TABLE X AS SELECT ...（无括号）
+        int asIdx = -1;
+        int depth = 0;
+        for (int i = next; i < t.size(); i++) {
+            Sql.Token tk = t.get(i);
+            if (tk.isPunct("(")) depth++;
+            else if (tk.isPunct(")")) depth--;
+            else if (depth == 0 && tk.isWord("AS") && i > 0 && !t.get(i - 1).isWord("COMMENT")) { asIdx = i; break; }
+        }
+        if (asIdx >= 0) {
+            int selIdx = -1;
+            for (int i = asIdx + 1; i < t.size(); i++) if (t.get(i).isWord("SELECT")) { selIdx = i; break; }
+            if (selIdx >= 0) {
+                Sel sel = parseSelect(t, selIdx, t.size());
+                tab.type = "MQT";
+                applySelect(tab, sel, text, "MQT");
+            }
+        }
+    }
+
+    private boolean containsRefresh(List<Sql.Token> t, int from, int to) {
+        for (int i = from; i < to; i++) {
+            if (t.get(i).isWord("REFRESH") || t.get(i).isWord("MATERIALIZED")) return true;
+        }
+        return false;
+    }
+
+    private void parseColumnDefs(Model.Table tab, List<Sql.Token> t, int from, int to) {
+        int depth = 0;
+        int start = from;
+        for (int i = from; i <= to; i++) {
+            boolean atEnd = i == to;
+            if (!atEnd) {
+                Sql.Token tk = t.get(i);
+                if (tk.isPunct("(")) depth++;
+                else if (tk.isPunct(")")) depth--;
+            }
+            if (atEnd || (depth == 0 && t.get(i).isPunct(","))) {
+                if (i > start) parseColumnItem(tab, t, start, i);
+                start = i + 1;
+            }
+        }
+    }
+
+    private void parseColumnItem(Model.Table tab, List<Sql.Token> t, int from, int to) {
+        Sql.Token f = t.get(from);
+        if (f.isWord("CONSTRAINT") || f.isWord("PRIMARY") || f.isWord("FOREIGN") || f.isWord("UNIQUE")
+                || f.isWord("CHECK") || f.isWord("PERIOD") || f.isWord("EXCLUDE")) {
+            parseTableConstraint(tab, t, from, to);
+            return;
+        }
+        if (!f.isIdent()) return;
+        String colName = f.type == Sql.Type.QIDENT ? f.up : f.raw;
+        Model.Column col = tab.addCol(colName);
+
+        int j = from + 1;
+        int depth = 0;
+        StringBuilder type = new StringBuilder();
+        boolean prevOperand = false;
+        while (j < to) {
+            Sql.Token tk = t.get(j);
+            if (tk.isPunct("(")) depth++;
+            else if (tk.isPunct(")")) depth--;
+            if (depth == 0 && tk.type == Sql.Type.WORD && Sql.isConstraintStart(tk.up)) break;
+            boolean operand = tk.isIdent() || tk.type == Sql.Type.NUMBER;
+            if (type.length() > 0 && prevOperand && operand) type.append(' ');
+            type.append(tk.type == Sql.Type.QIDENT ? tk.up : tk.raw);
+            prevOperand = operand || tk.isPunct(")");
+            j++;
+        }
+        col.type = type.toString().trim();
+        parseColumnConstraint(tab, col, t, j, to);
+    }
+
+    private void parseColumnConstraint(Model.Table tab, Model.Column col, List<Sql.Token> t, int from, int to) {
+        for (int i = from; i < to; i++) {
+            Sql.Token tk = t.get(i);
+            if (tk.isWord("NOT") && i + 1 < to && t.get(i + 1).isWord("NULL")) col.nullable = false;
+            if (tk.isWord("PRIMARY") && i + 1 < to && t.get(i + 1).isWord("KEY")) {
+                col.pk = true;
+                if (!tab.pk.contains(col.name)) tab.pk.add(col.name);
+            }
+            if (tk.isWord("REFERENCES")) {
+                Object[] ref = Sql.readName(t, i + 1);
+                if (ref != null) {
+                    String parent = (String) ref[0];
+                    int j = (Integer) ref[1];
+                    List<String> refCols = readParenNames(t, j);
+                    for (String rc : refCols) {
+                        addFk(tab, java.util.Collections.singletonList(col.name), parent,
+                                java.util.Collections.singletonList(rc), "");
+                    }
+                }
+            }
+        }
+    }
+
+    private void parseTableConstraint(Model.Table tab, List<Sql.Token> t, int from, int to) {
+        for (int i = from; i < to; i++) {
+            Sql.Token tk = t.get(i);
+            if (tk.isWord("PRIMARY") && i + 1 < to && t.get(i + 1).isWord("KEY")) {
+                List<String> cols = readParenNames(t, i + 2);
+                for (String c : cols) {
+                    if (!tab.pk.contains(c)) tab.pk.add(c);
+                    Model.Column col = tab.col(c);
+                    if (col != null) col.pk = true;
+                }
+            }
+            if (tk.isWord("FOREIGN") && i + 1 < to && t.get(i + 1).isWord("KEY")) {
+                List<String> childCols = readParenNames(t, i + 2);
+                int refIdx = -1;
+                for (int j = i + 2; j < to; j++) if (t.get(j).isWord("REFERENCES")) { refIdx = j; break; }
+                if (refIdx > 0) {
+                    Object[] ref = Sql.readName(t, refIdx + 1);
+                    if (ref != null) {
+                        String parent = (String) ref[0];
+                        List<String> parentCols = readParenNames(t, (Integer) ref[1]);
+                        addFk(tab, childCols, parent, parentCols, "");
+                    }
+                }
+            }
+        }
+    }
+
+    private void addFk(Model.Table child, List<String> childCols, String parentName,
+                       List<String> parentCols, String text) {
+        Model.Table parent = ds.table(parentName);
+        if (parent == null) {
+            ds.unresolvedRefs++;
+            return;
+        }
+        Model.Relation rel = new Model.Relation();
+        rel.from = parent.display;
+        rel.to = child.display;
+        rel.type = "JOIN";
+        rel.label = "外键关联";
+        rel.sourceKind = "FK";
+        rel.statement = text == null ? "" : text;
+        ds.addRelation(rel);
+
+        int n = Math.min(childCols.size(), parentCols.size());
+        for (int k = 0; k < n; k++) {
+            Model.ColumnRelation cr = new Model.ColumnRelation();
+            cr.fromTable = parent.display;
+            cr.fromColumn = parentCols.get(k);
+            cr.toTable = child.display;
+            cr.toColumn = childCols.get(k);
+            cr.type = "JOIN";
+            cr.expr = "REFERENCES " + parent.display + "(" + parentCols.get(k) + ")";
+            cr.sourceKind = "FK";
+            ds.addColumnRelation(cr);
+        }
+        Model.Predicate p = new Model.Predicate();
+        p.table = parent.display;
+        p.column = parentCols.isEmpty() ? "" : parentCols.get(0);
+        p.role = "JOIN";
+        p.target = child.display;
+        p.expr = "FOREIGN KEY REFERENCES " + parent.display;
+        ds.addPredicate(p);
+    }
+
+    private List<String> readParenNames(List<Sql.Token> t, int idx) {
+        List<String> out = new ArrayList<>();
+        if (idx >= t.size() || !t.get(idx).isPunct("(")) {
+            // 允许省略列清单
+            if (idx < t.size() && t.get(idx).isIdent()) out.add(t.get(idx).type == Sql.Type.QIDENT ? t.get(idx).up : t.get(idx).raw);
+            return out;
+        }
+        int close = Sql.findMatch(t, idx);
+        for (int i = idx + 1; i < close; i++) {
+            if (t.get(i).isIdent() && (i == idx + 1 || t.get(i - 1).isPunct(","))) {
+                out.add(t.get(i).type == Sql.Type.QIDENT ? t.get(i).up : t.get(i).raw);
+            }
+        }
+        return out;
+    }
+
+    // ---------------------------------------------------------------- ALTER TABLE
+
+    private void parseAlterTable(List<Sql.Token> t, int nameIdx, String text) {
+        Object[] nameObj = Sql.readName(t, nameIdx);
+        if (nameObj == null) return;
+        String childName = (String) nameObj[0];
+        Model.Table child = ds.table(childName);
+        if (child == null) {
+            child = new Model.Table(childName);
+            ds.register(child);
+            child.type = "TABLE";
+        }
+        int i = (Integer) nameObj[1];
+        for (; i < t.size(); i++) {
+            if (t.get(i).isWord("CONSTRAINT") || t.get(i).isWord("PRIMARY") || t.get(i).isWord("FOREIGN")) break;
+        }
+        if (i >= t.size()) return;
+        // 跳过约束名
+        if (t.get(i).isWord("CONSTRAINT")) {
+            i++;
+            if (i < t.size() && t.get(i).isIdent()) i++;
+        }
+        if (i < t.size() && t.get(i).isWord("PRIMARY")) {
+            List<String> cols = readParenNames(t, i + 2);
+            for (String c : cols) {
+                if (!child.pk.contains(c)) child.pk.add(c);
+                Model.Column col = child.col(c);
+                if (col != null) col.pk = true;
+            }
+        } else if (i < t.size() && t.get(i).isWord("FOREIGN")) {
+            List<String> childCols = readParenNames(t, i + 2);
+            int refIdx = -1;
+            for (int j = i + 2; j < t.size(); j++) if (t.get(j).isWord("REFERENCES")) { refIdx = j; break; }
+            if (refIdx > 0) {
+                Object[] ref = Sql.readName(t, refIdx + 1);
+                if (ref != null) {
+                    List<String> parentCols = readParenNames(t, (Integer) ref[1]);
+                    addFk(child, childCols, (String) ref[0], parentCols, text);
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- COMMENT
+
+    private void parseComment(List<Sql.Token> t, int idx) {
+        if (idx >= t.size()) return;
+        if (t.get(idx).isWord("TABLE")) {
+            Object[] n = Sql.readName(t, idx + 1);
+            Model.Table tab = n == null ? null : ds.table((String) n[0]);
+            if (tab == null) return;
+            tab.comment = readStringAfterIs(t, (Integer) n[1]);
+            return;
+        }
+        if (t.get(idx).isWord("COLUMN")) {
+            List<String> parts = new ArrayList<>();
+            int i = idx + 1;
+            while (i < t.size() && t.get(i).isIdent()) {
+                parts.add(t.get(i).type == Sql.Type.QIDENT ? t.get(i).up : t.get(i).raw);
+                if (i + 1 < t.size() && t.get(i + 1).isPunct(".")) { i += 2; continue; }
+                break;
+            }
+            if (parts.size() < 2) return;
+            String tableName = parts.size() >= 3 ? parts.get(0) + "." + parts.get(1) : parts.get(0);
+            String colName = parts.get(parts.size() - 1);
+            Model.Table tab = ds.table(tableName);
+            if (tab == null) return;
+            Model.Column col = tab.col(colName);
+            if (col != null) col.comment = readStringAfterIs(t, i);
+        }
+    }
+
+    private String readStringAfterIs(List<Sql.Token> t, int idx) {
+        for (int i = idx; i < t.size(); i++) {
+            if (t.get(i).isWord("IS")) {
+                for (int j = i + 1; j < t.size(); j++) {
+                    if (t.get(j).type == Sql.Type.STRING) {
+                        String s = t.get(j).raw;
+                        if (s.length() >= 2 && s.startsWith("'")) s = s.substring(1, s.length() - 1);
+                        return s.replace("''", "'");
+                    }
+                }
+            }
+        }
+        return "";
+    }
+
+    // ---------------------------------------------------------------- CREATE VIEW
+
+    private void parseCreateView(List<Sql.Token> t, int kw, String text) {
+        Object[] nameObj = Sql.readName(t, kw + 1);
+        if (nameObj == null) return;
+        String display = (String) nameObj[0];
+        int next = (Integer) nameObj[1];
+        Model.Table view = ds.table(display);
+        if (view == null) {
+            view = new Model.Table(display);
+            ds.register(view);
+        }
+        view.sql = text;
+        view.type = "VIEW";
+        view.statementIndex = ds.statementCount - 1;
+
+        List<String> explicitCols = new ArrayList<>();
+        if (next < t.size() && t.get(next).isPunct("(")) {
+            int close = Sql.findMatch(t, next);
+            for (int i = next + 1; i < close; i++) {
+                if (t.get(i).isIdent()) explicitCols.add(t.get(i).type == Sql.Type.QIDENT ? t.get(i).up : t.get(i).raw);
+            }
+            next = close + 1;
+        }
+        int asIdx = -1;
+        for (int i = next; i < t.size(); i++) {
+            if (t.get(i).isWord("AS")) { asIdx = i; break; }
+        }
+        if (asIdx < 0) return;
+        int selIdx = -1;
+        for (int i = asIdx + 1; i < t.size(); i++) {
+            if (t.get(i).isWord("SELECT") || t.get(i).isWord("WITH")) { selIdx = i; break; }
+        }
+        if (selIdx < 0) return;
+
+        Sel sel = parseSelect(t, selIdx, t.size());
+        if (!explicitCols.isEmpty()) {
+            for (int i = 0; i < explicitCols.size(); i++) {
+                Model.Column c = view.addCol(explicitCols.get(i));
+                if (i < sel.items.size()) c.expr = sel.items.get(i).expr;
+            }
+        }
+        ds.viewStatements++;
+        applySelect(view, sel, text, "VIEW");
+    }
+
+    // ---------------------------------------------------------------- INSERT ... SELECT
+
+    private void parseInsert(List<Sql.Token> t, int nameIdx, String text) {
+        Object[] nameObj = Sql.readName(t, nameIdx);
+        if (nameObj == null) return;
+        String display = (String) nameObj[0];
+        int next = (Integer) nameObj[1];
+        List<String> targetCols = new ArrayList<>();
+        if (next < t.size() && t.get(next).isPunct("(")) {
+            int close = Sql.findMatch(t, next);
+            targetCols = readParenNames(t, next);
+            next = close + 1;
+        }
+        int end = t.size();
+        int depth = 0;
+        for (int i = next; i < t.size(); i++) {
+            if (t.get(i).isPunct("(")) depth++;
+            else if (t.get(i).isPunct(")")) depth = Math.max(0, depth - 1);
+            else if (depth == 0 && t.get(i).isPunct(";")) { end = i; break; }
+        }
+        int selIdx = -1;
+        for (int i = next; i < end; i++) {
+            if (t.get(i).isWord("SELECT") || t.get(i).isWord("WITH")) { selIdx = i; break; }
+            if (t.get(i).isWord("VALUES")) return;
+        }
+        if (selIdx < 0) return;
+        Model.Table target = ds.table(display);
+        if (target == null) {
+            target = new Model.Table(display);
+            target.type = "TABLE";
+            ds.register(target);
+        }
+        Sel sel = parseSelect(t, selIdx, end);
+        applySelect(target, sel, text, "INSERT", targetCols);
+    }
+
+    // ---------------------------------------------------------------- ROUTINE
+
+    private void parseRoutine(List<Sql.Token> t, int kw, String text, String kind) {
+        Object[] nameObj = Sql.readName(t, kw + 1);
+        if (nameObj == null) return;
+        Model.Table proc = ds.table((String) nameObj[0]);
+        if (proc == null) {
+            proc = new Model.Table((String) nameObj[0]);
+            ds.register(proc);
+        }
+        proc.type = "PROCEDURE";
+        proc.sql = text;
+        proc.statementIndex = ds.statementCount - 1;
+
+        // 扫过程体里的 INSERT INTO ... SELECT
+        for (int i = 0; i < t.size() - 2; i++) {
+            if (t.get(i).isWord("INSERT") && t.get(i + 1).isWord("INTO")) {
+                parseInsert(t, i + 2, text);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- SELECT 解析
+
+    static final class Ref {
+        String table;
+        String column;
+        String role;
+        String expr;
+    }
+
+    static final class Item {
+        String out;
+        String expr;
+        boolean star;
+        String starTable;
+        List<Ref> refs = new ArrayList<>();
+    }
+
+    static final class Sel {
+        List<String> sources = new ArrayList<>();
+        Map<String, List<String>> aliases = new LinkedHashMap<>();
+        List<Item> items = new ArrayList<>();
+        List<Ref> predicates = new ArrayList<>();
+    }
+
+    private Sel parseSelect(List<Sql.Token> t, int from, int to) {
+        while (from < to && t.get(from).isPunct("(")) {
+            int close = Sql.findMatch(t, from);
+            if (close >= to - 1) { from++; to--; } else break;
+        }
+        Sel sel = new Sel();
+        if (from >= to) return sel;
+
+        int depth = 0;
+        List<Integer> unions = new ArrayList<>();
+        for (int i = from; i < to; i++) {
+            Sql.Token tk = t.get(i);
+            if (tk.isPunct("(")) depth++;
+            else if (tk.isPunct(")")) depth--;
+            else if (depth == 0 && (tk.isWord("UNION") || tk.isWord("EXCEPT") || tk.isWord("INTERSECT"))) unions.add(i);
+        }
+        if (!unions.isEmpty()) {
+            List<int[]> branches = new ArrayList<>();
+            int s = from;
+            for (int u : unions) {
+                branches.add(new int[]{s, u});
+                s = u + 1;
+                if (s < to && t.get(s).isWord("ALL")) s++;
+            }
+            branches.add(new int[]{s, to});
+            Sel merged = new Sel();
+            Sel first = null;
+            for (int bi = 0; bi < branches.size(); bi++) {
+                int[] br = branches.get(bi);
+                if (br[1] <= br[0]) continue;
+                Sel part = parseSelect(t, br[0], br[1]);
+                if (first == null) { first = part; merged.items.addAll(part.items); }
+                else {
+                    for (int k = 0; k < merged.items.size() && k < part.items.size(); k++) {
+                        merged.items.get(k).refs.addAll(part.items.get(k).refs);
+                    }
+                }
+                for (String src : part.sources) if (!merged.sources.contains(src)) merged.sources.add(src);
+                for (Map.Entry<String, List<String>> e : part.aliases.entrySet()) {
+                    List<String> list = merged.aliases.computeIfAbsent(e.getKey(), k -> new ArrayList<>());
+                    for (String v : e.getValue()) if (!list.contains(v)) list.add(v);
+                }
+                merged.predicates.addAll(part.predicates);
+            }
+            if (merged.items.isEmpty()) merged.items.addAll(sel.items);
+            return merged;
+        }
+
+        int selectIdx = -1;
+        for (int i = from; i < to; i++) {
+            if (t.get(i).isWord("SELECT")) { selectIdx = i; break; }
+        }
+        if (selectIdx < 0) return sel;
+        int p = selectIdx + 1;
+        if (p < to && (t.get(p).isWord("DISTINCT") || t.get(p).isWord("ALL")) || (p + 1 < to && t.get(p).isWord("ALL") && t.get(p + 1).isWord("DISTINCT"))) p++;
+        if (p < to && t.get(p).isWord("ALL") && p + 1 < to && t.get(p + 1).isWord("DISTINCT")) p += 2;
+
+        int listEnd = to;
+        int fromIdx = -1;
+        depth = 0;
+        for (int i = p; i < to; i++) {
+            Sql.Token tk = t.get(i);
+            if (tk.isPunct("(")) depth++;
+            else if (tk.isPunct(")")) depth--;
+            else if (depth == 0 && tk.isWord("FROM")) { listEnd = i; fromIdx = i; break; }
+        }
+
+        // FROM 子句范围
+        int fromEnd = to;
+        if (fromIdx >= 0) {
+            depth = 0;
+            for (int i = fromIdx + 1; i < to; i++) {
+                Sql.Token tk = t.get(i);
+                if (tk.isPunct("(")) depth++;
+                else if (tk.isPunct(")")) depth--;
+                else if (depth == 0 && tk.type == Sql.Type.WORD && SELECT_END_WORDS.contains(tk.up)) { fromEnd = i; break; }
+            }
+            parseFrom(sel, t, fromIdx + 1, fromEnd);
+        }
+
+        // 选择列表
+        List<int[]> items = splitCommas(t, p, listEnd);
+        int autoIdx = 0;
+        for (int[] item : items) {
+            Item it = parseItem(sel, t, item[0], item[1], autoIdx);
+            if (it != null) {
+                sel.items.add(it);
+                autoIdx++;
+            }
+        }
+
+        // WHERE / HAVING
+        for (int i = fromEnd; i < to; i++) {
+            if ((t.get(i).isWord("WHERE") || t.get(i).isWord("HAVING")) && depthAt(t, i, from, to) == 0) {
+                int end = to;
+                for (int j = i + 1; j < to; j++) {
+                    if (depthAt(t, j, from, to) == 0 && t.get(j).type == Sql.Type.WORD) {
+                        String w = t.get(j).up;
+                        if (w.equals("GROUP") || w.equals("ORDER") || w.equals("FETCH") || w.equals("QUALIFY")
+                                || w.equals("UNION") || w.equals("EXCEPT") || w.equals("INTERSECT")) { end = j; break; }
+                    }
+                }
+                collectPredicates(sel, t, i + 1, end, "FILTER");
+            }
+            if (t.get(i).isWord("ON") && depthAt(t, i, from, to) == 0) {
+                int end = to;
+                for (int j = i + 1; j < to; j++) {
+                    if (depthAt(t, j, from, to) == 0 && (t.get(j).isWord("JOIN") || t.get(j).isWord("INNER")
+                            || t.get(j).isWord("LEFT") || t.get(j).isWord("RIGHT") || t.get(j).isWord("FULL")
+                            || t.get(j).isWord("CROSS") || t.get(j).isPunct(","))) { end = j; break; }
+                }
+                collectPredicates(sel, t, i + 1, end, "JOIN");
+            }
+        }
+        return sel;
+    }
+
+    private int depthAt(List<Sql.Token> t, int idx, int from, int to) {
+        int depth = 0;
+        for (int i = from; i < idx; i++) {
+            if (t.get(i).isPunct("(")) depth++;
+            else if (t.get(i).isPunct(")")) depth = Math.max(0, depth - 1);
+        }
+        return depth;
+    }
+
+    private List<int[]> splitCommas(List<Sql.Token> t, int from, int to) {
+        List<int[]> out = new ArrayList<>();
+        int depth = 0;
+        int start = from;
+        for (int i = from; i <= to; i++) {
+            boolean end = i == to;
+            if (!end) {
+                Sql.Token tk = t.get(i);
+                if (tk.isPunct("(")) depth++;
+                else if (tk.isPunct(")")) depth--;
+            }
+            if (end || (depth == 0 && t.get(i).isPunct(","))) {
+                if (i > start) out.add(new int[]{start, i});
+                start = i + 1;
+            }
+        }
+        return out;
+    }
+
+    private void parseFrom(Sel sel, List<Sql.Token> t, int from, int to) {
+        int i = from;
+        while (i < to) {
+            Sql.Token tk = t.get(i);
+            if (tk.isPunct(",") || tk.isPunct("(")) {
+                if (tk.isPunct("(") && i + 1 < to && t.get(i + 1).isWord("SELECT")) {
+                    int close = Sql.findMatch(t, i);
+                    Sel sub = parseSelect(t, i + 1, Math.min(close, to));
+                    for (String s : sub.sources) if (!sel.sources.contains(s)) sel.sources.add(s);
+                    for (Map.Entry<String, List<String>> e : sub.aliases.entrySet())
+                        sel.aliases.computeIfAbsent(e.getKey(), k -> new ArrayList<>()).addAll(e.getValue());
+                    i = close + 1;
+                    String alias = readAlias(t, i, to);
+                    if (alias != null) {
+                        sel.aliases.put(alias.toUpperCase(), new ArrayList<>(sub.sources));
+                        i = skipAlias(t, i);
+                    }
+                    continue;
+                }
+                i++;
+                continue;
+            }
+            if (tk.type == Sql.Type.WORD && (JOIN_WORDS.contains(tk.up) || tk.up.equals("LATERAL"))) { i++; continue; }
+            if (tk.isWord("ON") || tk.isWord("USING")) {
+                i = skipCondition(t, i, to);
+                continue;
+            }
+            if (tk.isIdent()) {
+                Object[] nameObj = Sql.readName(t, i);
+                if (nameObj == null) { i++; continue; }
+                String display = (String) nameObj[0];
+                i = (Integer) nameObj[1];
+                if (isKeywordName(display)) continue;
+                if (!sel.sources.contains(display)) sel.sources.add(display);
+                String alias = readAlias(t, i, to);
+                if (alias != null) {
+                    i = skipAlias(t, i);
+                    sel.aliases.computeIfAbsent(alias.toUpperCase(), k -> new ArrayList<>()).add(display);
+                }
+                continue;
+            }
+            i++;
+        }
+    }
+
+    private boolean isKeywordName(String name) {
+        if (name == null) return false;
+        String up = name.toUpperCase();
+        return Sql.KEYWORDS.contains(up) || up.equals("TABLE") || up.equals("ONLY");
+    }
+
+    private int skipCondition(List<Sql.Token> t, int idx, int to) {
+        int i = idx + 1;
+        int depth = 0;
+        while (i < to) {
+            Sql.Token tk = t.get(i);
+            if (tk.isPunct("(")) depth++;
+            else if (tk.isPunct(")")) depth--;
+            else if (depth == 0 && (tk.isWord("JOIN") || tk.isWord("INNER") || tk.isWord("LEFT") || tk.isWord("RIGHT")
+                    || tk.isWord("FULL") || tk.isWord("CROSS") || tk.isPunct(","))) break;
+            i++;
+        }
+        return i;
+    }
+
+    private String readAlias(List<Sql.Token> t, int idx, int to) {
+        if (idx >= to) return null;
+        if (t.get(idx).isWord("AS") && idx + 1 < to && t.get(idx + 1).isIdent()) {
+            return t.get(idx + 1).type == Sql.Type.QIDENT ? t.get(idx + 1).up : t.get(idx + 1).raw;
+        }
+        if (t.get(idx).isIdent()) {
+            String up = t.get(idx).up.toUpperCase();
+            if (!Sql.KEYWORDS.contains(up) && !JOIN_WORDS.contains(up) && !up.equals("ON") && !up.equals("USING")) {
+                return t.get(idx).type == Sql.Type.QIDENT ? t.get(idx).up : t.get(idx).raw;
+            }
+        }
+        return null;
+    }
+
+    private int skipAlias(List<Sql.Token> t, int idx) {
+        if (idx < t.size() && t.get(idx).isWord("AS")) return idx + 2;
+        return idx + 1;
+    }
+
+    private Item parseItem(Sel sel, List<Sql.Token> t, int from, int to, int autoIdx) {
+        if (to <= from) return null;
+        Item it = new Item();
+        int exprEnd = to;
+        String alias = null;
+
+        // 尾部别名
+        if (to - 1 > from && t.get(to - 1).isIdent()) {
+            Sql.Token last = t.get(to - 1);
+            boolean lastKeyword = last.type == Sql.Type.WORD && Sql.KEYWORDS.contains(last.up);
+            if (!lastKeyword) {
+                int prev = to - 2;
+                if (t.get(prev).isWord("AS")) {
+                    alias = last.type == Sql.Type.QIDENT ? last.up : last.raw;
+                    exprEnd = prev;
+                } else if (!t.get(prev).isPunct(".") && !t.get(prev).isPunct("+") && !t.get(prev).isPunct("-")
+                        && !t.get(prev).isPunct("*") && !t.get(prev).isPunct("/") && !t.get(prev).isPunct("||")
+                        && (t.get(prev).isPunct(")") || t.get(prev).type == Sql.Type.NUMBER
+                        || t.get(prev).type == Sql.Type.STRING || t.get(prev).isIdent())) {
+                    alias = last.type == Sql.Type.QIDENT ? last.up : last.raw;
+                    exprEnd = to - 1;
+                }
+            }
+        }
+
+        // 星号
+        if (exprEnd - from == 1 && t.get(from).isPunct("*")) {
+            it.star = true;
+            it.out = null;
+        } else if (exprEnd - from == 3 && t.get(from).isIdent() && t.get(from + 1).isPunct(".") && t.get(from + 2).isPunct("*")) {
+            it.star = true;
+            it.starTable = t.get(from).type == Sql.Type.QIDENT ? t.get(from).up : t.get(from).raw;
+            it.out = null;
+        }
+
+        String expr = Sql.raw(t, from, exprEnd);
+        it.expr = expr;
+        it.out = alias;
+
+        if (!it.star) {
+            if (exprEnd - from >= 1) {
+                int lastTok = exprEnd - 1;
+                boolean simple = false;
+                if (t.get(from).isIdent() && exprEnd - from == 1 && !Sql.KEYWORDS.contains(t.get(from).up)) {
+                    simple = true;
+                } else if (exprEnd - from == 3 && t.get(from).isIdent() && t.get(from + 1).isPunct(".") && t.get(from + 2).isIdent()) {
+                    simple = true;
+                }
+                if (simple) {
+                    String col = t.get(lastTok).type == Sql.Type.QIDENT ? t.get(lastTok).up : t.get(lastTok).raw;
+                    String qual = exprEnd - from == 3 ? (t.get(from).type == Sql.Type.QIDENT ? t.get(from).up : t.get(from).raw) : null;
+                    if (it.out == null) it.out = col;
+                    resolveRef(sel, it.refs, qual, col, "DATA", expr);
+                    if (it.refs.isEmpty()) {
+                        Ref r = new Ref();
+                        r.table = qual;
+                        r.column = col;
+                        r.role = "DATA";
+                        r.expr = expr;
+                        it.refs.add(r);
+                    }
+                } else {
+                    collectRefsInto(sel, it.refs, t, from, exprEnd, "DATA");
+                    if (it.out == null) {
+                        if (exprEnd - from == 3 && t.get(from + 1).isPunct(".")) it.out = null;
+                        else it.out = null;
+                    }
+                }
+            }
+        } else {
+            it.out = null;
+        }
+        if (it.out == null) it.out = "COL_" + (autoIdx + 1);
+        return it;
+    }
+
+    private void collectPredicates(Sel sel, List<Sql.Token> t, int from, int to, String role) {
+        List<Ref> refs = new ArrayList<>();
+        collectRefsInto(sel, refs, t, from, to, role);
+        for (Ref r : refs) sel.predicates.add(r);
+    }
+
+    private void collectRefsInto(Sel sel, List<Ref> out, List<Sql.Token> t, int from, int to, String role) {
+        for (int i = from; i < to; i++) {
+            Sql.Token tk = t.get(i);
+            if (!tk.isIdent()) continue;
+            if (tk.type == Sql.Type.WORD && Sql.KEYWORDS.contains(tk.up)) continue;
+            boolean qualified = i >= 2 && t.get(i - 1).isPunct(".") && t.get(i - 2).isIdent();
+            boolean functionCall = i + 1 < to && t.get(i + 1).isPunct("(") && !qualified;
+            if (functionCall) continue;
+            // 表别名 / 表名前缀本身不是列引用
+            if (i + 1 < to && t.get(i + 1).isPunct(".")) continue;
+            if (qualified) {
+                String q = t.get(i - 2).type == Sql.Type.QIDENT ? t.get(i - 2).up : t.get(i - 2).raw;
+                String col = tk.type == Sql.Type.QIDENT ? tk.up : tk.raw;
+                resolveRef(sel, out, q, col, role, Sql.raw(t, from, to));
+            } else {
+                String col = tk.type == Sql.Type.QIDENT ? tk.up : tk.raw;
+                resolveRef(sel, out, null, col, role, Sql.raw(t, from, to));
+            }
+        }
+    }
+
+    private void resolveRef(Sel sel, List<Ref> out, String qualifier, String column, String role, String expr) {
+        List<String> candidates = new ArrayList<>();
+        if (qualifier != null) {
+            List<String> al = sel.aliases.get(qualifier.toUpperCase());
+            if (al != null && !al.isEmpty()) candidates.addAll(al);
+            else {
+                for (String s : sel.sources) {
+                    if (s.equalsIgnoreCase(qualifier) || Sql.shortName(s).equalsIgnoreCase(qualifier)) {
+                        if (!candidates.contains(s)) candidates.add(s);
+                    }
+                }
+            }
+        } else {
+            for (String s : sel.sources) {
+                Model.Table tab = ds.table(s);
+                if (tab != null && tab.col(column) != null) candidates.add(s);
+                else if (tab == null) candidates.add(s);
+            }
+        }
+
+        if (candidates.isEmpty() && qualifier != null) {
+            // 未知表，仍记录
+            Ref r = new Ref();
+            r.table = qualifier;
+            r.column = column;
+            r.role = role;
+            r.expr = expr;
+            out.add(r);
+            return;
+        }
+        if (candidates.isEmpty()) {
+            if (qualifier == null && sel.sources.size() == 1) candidates.add(sel.sources.get(0));
+        }
+        for (String c : candidates) {
+            Ref r = new Ref();
+            r.table = c;
+            r.column = column;
+            r.role = role;
+            r.expr = expr;
+            out.add(r);
+        }
+    }
+
+    // ---------------------------------------------------------------- 应用查询结果
+
+    private void applySelect(Model.Table target, Sel sel, String text, String sourceKind) {
+        applySelect(target, sel, text, sourceKind, null);
+    }
+
+    private void applySelect(Model.Table target, Sel sel, String text, String sourceKind, List<String> targetCols) {
+        // 目标字段
+        if (targetCols != null && !targetCols.isEmpty()) {
+            for (String c : targetCols) if (target.col(c) == null) target.columns.put(c.toUpperCase(), new Model.Column(c));
+        } else if (target.columns.isEmpty()) {
+            for (Item it : sel.items) {
+                if (it.star) continue;
+                target.addCol(it.out);
+                Model.Column c = target.columns.get(it.out.toUpperCase());
+                if (c != null) c.expr = it.expr;
+            }
+        }
+
+        // 表级关系
+        for (String src : sel.sources) {
+            Model.Relation rel = new Model.Relation();
+            rel.from = src;
+            rel.to = target.display;
+            rel.type = "DATA";
+            rel.label = sourceKind;
+            rel.sourceKind = sourceKind;
+            rel.statement = text;
+            if (ds.table(src) == null) { rel.unresolvedFrom = true; ds.unresolvedRefs++; }
+            ds.addRelation(rel);
+        }
+        for (Ref p : sel.predicates) {
+            Model.Relation rel = new Model.Relation();
+            rel.from = p.table;
+            rel.to = target.display;
+            rel.type = p.role;
+            rel.label = p.role.equals("JOIN") ? "关联条件" : "筛选条件";
+            rel.sourceKind = sourceKind;
+            rel.statement = text;
+            if (ds.table(p.table) == null) rel.unresolvedFrom = true;
+            ds.addRelation(rel);
+
+            Model.Predicate pred = new Model.Predicate();
+            pred.table = p.table;
+            pred.column = p.column;
+            pred.role = p.role;
+            pred.target = target.display;
+            pred.expr = p.expr;
+            pred.statement = text;
+            ds.addPredicate(pred);
+        }
+
+        // 字段级关系
+        for (int i = 0; i < sel.items.size(); i++) {
+            Item it = sel.items.get(i);
+            List<String> outCols = new ArrayList<>();
+            if (it.star) {
+                List<String> tables = new ArrayList<>();
+                if (it.starTable != null) {
+                    List<String> al = sel.aliases.get(it.starTable.toUpperCase());
+                    if (al != null) tables.addAll(al);
+                    else tables.add(it.starTable);
+                } else tables.addAll(sel.sources);
+                for (String tn : tables) {
+                    Model.Table tab = ds.table(tn);
+                    if (tab == null) continue;
+                    for (Model.Column c : tab.columns.values()) {
+                        addColEdge(tn, c.name, target.display, c.name, "DATA", c.name, sourceKind);
+                        if (target.col(c.name) == null) {
+                            Model.Column nc = target.addCol(c.name);
+                            nc.expr = c.name;
+                            nc.virtual = true;
+                        }
+                    }
+                }
+                continue;
+            }
+            String outCol = null;
+            if (targetCols != null && i < targetCols.size()) outCol = targetCols.get(i);
+            else if (!target.columns.isEmpty() && target.columns.size() > i) {
+                outCol = target.columns.values().stream().skip(i).findFirst().map(c -> c.name).orElse(it.out);
+            } else outCol = it.out;
+
+            for (Ref r : it.refs) {
+                if (r.table == null || !r.role.equals("DATA")) continue;
+                addColEdge(r.table, r.column, target.display, outCol, "DATA", it.expr, sourceKind);
+            }
+        }
+    }
+
+    private void addColEdge(String fromTable, String fromCol, String toTable, String toCol,
+                            String type, String expr, String sourceKind) {
+        if (fromCol == null || fromCol.isEmpty() || toCol == null || toCol.isEmpty()) return;
+        Model.ColumnRelation cr = new Model.ColumnRelation();
+        cr.fromTable = fromTable;
+        cr.fromColumn = fromCol;
+        cr.toTable = toTable;
+        cr.toColumn = toCol;
+        cr.type = type;
+        cr.expr = expr;
+        cr.sourceKind = sourceKind;
+        ds.addColumnRelation(cr);
+    }
+}
