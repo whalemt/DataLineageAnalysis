@@ -998,6 +998,7 @@
     const warnings = meta.warnings || [];
     $('#reportBody').innerHTML = `<div class="report-grid">` +
       cell('解析语句', fmt(meta.statementCount)) +
+      cell('跳过语句', fmt(meta.skippedStatements || 0)) +
       cell('对象总数', fmt(s.objects)) +
       cell('表', fmt(s.tables)) +
       cell('视图', fmt(s.views)) +
@@ -1016,11 +1017,14 @@
       `<div>条件依赖</div><div>WHERE / HAVING 记为 FILTER；JOIN ON 与外键记为 JOIN</div>` +
       `<div>字段覆盖率</div><div>存在上游 DATA 映射的目标字段 / 全部字段（含视图与维表）</div>` +
       `<div>未解析引用</div><div>${fmt(meta.unresolved)} 个（引用对象未在本文件中定义）</div>` +
+      `<div>跳过语句</div><div>${(meta.skippedStatements || 0)
+        ? fmt(meta.skippedStatements) + ' 条未解析（' + Object.keys(meta.skippedByType || {}).map(k => esc(k) + ' × ' + fmt(meta.skippedByType[k])).join('、') + '），这部分血缘未纳入分析'
+        : '无，所有语句类型均已解析'}</div>` +
       `</div></div>` +
       `<div class="kv-card"><h4>解析告警 ${warnings.length ? '(' + warnings.length + ')' : ''}</h4>` +
       (warnings.length
         ? `<div style="padding:10px 14px">${warnings.map(w => `<div class="warn-item">⚠ ${esc(w)}</div>`).join('')}</div>`
-        : `<div class="empty-tip">无告警，所有语句均按预期解析</div>`) +
+        : `<div class="empty-tip">${(meta.skippedStatements || 0) ? '无解析告警，但有 ' + fmt(meta.skippedStatements) + ' 条语句被跳过（见上方跳过语句）' : '无告警，所有语句均按预期解析'}</div>`) +
       `</div>`;
   }
 

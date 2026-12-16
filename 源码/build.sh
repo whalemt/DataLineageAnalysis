@@ -14,13 +14,22 @@ echo "[2/4] 编译 jakarta (Tomcat 10+)"
 rm -rf build/jakarta-src build/jakarta-webapp
 mkdir -p build/jakarta-src build/jakarta-webapp/WEB-INF/classes
 cp -r src/main/java/* build/jakarta-src/
-sed -i 's/javax\.servlet/jakarta.servlet/g' build/jakarta-src/com/lineage/ApiServlet.java
+find build/jakarta-src -name '*.java' -exec sed -i 's/javax\.servlet/jakarta.servlet/g' {} +
+if grep -rq 'javax\.servlet' build/jakarta-src; then
+  echo "错误：jakarta 源码仍残留 javax.servlet 引用" >&2
+  grep -rn 'javax\.servlet' build/jakarta-src >&2
+  exit 1
+fi
 javac --release 11 -encoding UTF-8 -cp lib/jakarta.servlet-api-6.0.0.jar \
   -d out/jakarta $(find build/jakarta-src -name '*.java')
 cp -r src/main/webapp/* build/jakarta-webapp/
 cp -r out/jakarta/* build/jakarta-webapp/WEB-INF/classes/
 sed 's#http://xmlns.jcp.org/xml/ns/javaee http://xmlns.jcp.org/xml/ns/javaee/web-app_3_1.xsd#https://jakarta.ee/xml/ns/jakartaee https://jakarta.ee/xml/ns/jakartaee/web-app_5_0.xsd#; s#xmlns="http://xmlns.jcp.org/xml/ns/javaee"#xmlns="https://jakarta.ee/xml/ns/jakartaee"#; s#version="3.1"#version="5.0"#' \
   src/main/webapp/WEB-INF/web.xml > build/jakarta-webapp/WEB-INF/web.xml
+grep -q 'jakarta.ee/xml/ns/jakartaee' build/jakarta-webapp/WEB-INF/web.xml || {
+  echo "错误：jakarta 包 web.xml 命名空间转换失败" >&2
+  exit 1
+}
 (cd build/jakarta-webapp && jar cf ../../dist/db2look-lineage-tomcat10.war .)
 
 echo "[3/4] 打包源码"

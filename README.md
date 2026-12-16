@@ -6,7 +6,7 @@
 
 ## 功能
 
-- **上传即分析**：拖拽 `.sql` / `.txt` / `.db2look` 文件，自动识别 UTF-8 与 GBK/GB18030 编码；单文件上限 200MB。
+- **上传即分析**：拖拽 `.sql` / `.txt` / `.db2look` 文件，自动识别 UTF-8 与 GBK/GB18030 编码；单文件上限 200MB，同时最多 2 个上传解析任务（超限返回 429 请稍后重试）；上传的数据集仅归上传它的浏览器 session，其他人无法枚举或读取（示例数据集所有人可访问）。
 - **8 个页签**：对象概览、表级血缘图、字段级血缘图、字段明细、全部使用位置、SQL 证据、影响范围、解析报告。
 - **表级血缘**：按上游 → FOCUS → 下游分层布局，支持横/纵切换、缩放平移、按 7 类边型过滤（DATA / DERIVED / VALUE_CONTROL / FILTER / JOIN / LOOKUP / CALL）。节点左键仅可选中文字，单击/双击不触发业务操作，下钻统一走右键菜单。
 - **右键操作**：血缘图节点右键打开菜单，可查看对象详情、复制对象全名/短名/注释/直连关系/链接/SQL；字段节点可查看所属对象/字段明细，并复制字段全名、注释、表达式与链接。对象标题和字段明细行也支持右键复制或一键复制。
@@ -16,7 +16,7 @@
 - **影响分析**：任意对象/字段的 N 层上下游、全部使用位置与原始 SQL 证据。
 - **导出**：表级 CSV / Excel、字段级 Excel、Markdown、Mermaid、PDF（浏览器打印）。
 
-> 界面页头显示当前构建版本 `v2026-11-25d · 连线就近命中`。服务端已统一返回 `Cache-Control: no-store`，前端资源带 `?v=` 参数；如果页头没有这个标记，说明打开的仍是旧页面，刷新或新开标签页即可。
+> 界面页头显示当前构建版本 `v2026-12-15a · 第一批加固`。服务端已统一返回 `Cache-Control: no-store`，前端资源带 `?v=` 参数；如果页头没有这个标记，说明打开的仍是旧页面，刷新或新开标签页即可。
 
 ## 交付物
 
@@ -55,7 +55,7 @@ Tomcat 10 起包名从 `javax.servlet` 改为 `jakarta.servlet`，请改用 `db2
 
 ### 建议的 JVM 参数
 
-解析结果常驻内存（最多保留 8 个数据集，LRU 淘汰），大文件建议：
+解析结果常驻内存（最多保留 8 个数据集，LRU 淘汰，示例数据集常驻），大文件建议：
 
 ```bash
 export CATALINA_OPTS="-Xms512m -Xmx2g -Dfile.encoding=UTF-8"
@@ -120,7 +120,7 @@ ODS.ODS_LN_LOAN_ACCT
 | 条件 | `WHERE` / `HAVING` 记为 FILTER；`JOIN ON` 与外键记为 JOIN |
 | 语句切分 | 识别字符串、双引号标识符、注释；存储过程 `BEGIN...END` 体内的分号不切分 |
 
-**已知边界**：不解析动态 SQL、`EXECUTE IMMEDIATE`、递归 CTE 内的字段级映射；CTE 作为临时结果跳过；未在 DB2LOOK 中定义的外部对象会以 EXTERNAL 节点呈现并在解析报告中计数。
+**已知边界**：不解析动态 SQL、`EXECUTE IMMEDIATE`、递归 CTE 内的字段级映射；CTE 作为临时结果跳过；MERGE / UPDATE / DELETE / 触发器等暂不支持的语句会在解析报告中按类型统计“跳过语句”数量，让未纳入分析的血缘可见；未在 DB2LOOK 中定义的外部对象会以 EXTERNAL 节点呈现并在解析报告中计数。
 
 ## 界面
 
@@ -146,7 +146,7 @@ ODS.ODS_LN_LOAN_ACCT
 | --- | --- | --- |
 | POST | `/api/upload` | 上传 DDL。raw body + `X-File-Name` 头，或 multipart `file` 字段 |
 | GET | `/api/demo` | 加载内置示例，返回 `id` |
-| GET | `/api/list` | 当前内存中的数据集列表 |
+| GET | `/api/list` | 当前 session 的数据集列表（不枚举他人数据集） |
 | GET | `/api/dataset?ds=` | 数据集元信息、统计、对象与字段清单 |
 | GET | `/api/object?ds=&name=&depth=&dir=&field=` | 单个对象的血缘图、字段、使用位置、影响范围 |
 | GET | `/api/search?ds=&q=&type=` | 搜索表/字段/视图/过程/中文注释 |
@@ -176,11 +176,11 @@ cp -r out/classes/* build/webapp/WEB-INF/classes/
 (cd build/webapp && jar cf ../../dist/db2look-lineage.war .)
 ```
 
-或直接执行 `./build.sh`（同时产出 javax 与 jakarta 两个包）。
+或直接执行 `./build.sh`（同时产出 javax 与 jakarta 两个包，含构建后自检）。回归测试：`bash test/run-tests.sh`（零依赖断言式测试，含示例黄金值）；GitHub Actions 会在 push / PR 时自动跑测试与双线构建。
 
 ### Windows
 
-安装 JDK 8+ 后执行 `build.bat`，或在 Git Bash 中执行 `build.sh`。
+安装 JDK 11+ 后执行 `build.bat`（同时产出 javax 与 jakarta 两个包），或在 Git Bash 中执行 `build.sh`。Maven（`pom.xml`）仅覆盖 javax 线。
 
 ## 已验证环境
 

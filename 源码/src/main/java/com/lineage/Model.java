@@ -106,7 +106,10 @@ public final class Model {
         public long createdAt = System.currentTimeMillis();
         public long parseMs;
         public int statementCount;
-        public String sqlText;
+        /** 未解析（跳过）语句数：MERGE/UPDATE/DELETE/触发器等当前不支持的语句，让盲区在报告中可见。 */
+        public int skippedStatements;
+        /** 跳过语句按类型计数，如 MERGE、CREATE TRIGGER。 */
+        public Map<String, Integer> skippedByType = new LinkedHashMap<>();
         public Map<String, Table> objects = new LinkedHashMap<>();
         public Map<String, List<Table>> byShortName = new LinkedHashMap<>();
         public List<Relation> relations = new ArrayList<>();
@@ -120,6 +123,12 @@ public final class Model {
         public int unresolvedRefs;
         public List<Predicate> predicates = new ArrayList<>();
         public Map<String, List<Predicate>> predicateIndex = new LinkedHashMap<>();
+
+        public void addSkipped(String type) {
+            skippedStatements++;
+            Integer n = skippedByType.get(type);
+            skippedByType.put(type, n == null ? 1 : n + 1);
+        }
 
         public void addPredicate(Predicate p) {
             for (Predicate e : predicates) {
