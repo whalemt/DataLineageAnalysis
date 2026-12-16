@@ -66,6 +66,10 @@ public final class LineageService {
         j.kv("createdAt", ds.createdAt);
         j.kv("parseMs", ds.parseMs);
         j.kv("statementCount", ds.statementCount);
+        j.kv("skippedStatements", ds.skippedStatements);
+        j.key("skippedByType").startObj();
+        for (Map.Entry<String, Integer> e : ds.skippedByType.entrySet()) j.kv(e.getKey(), e.getValue());
+        j.endObj();
         j.kv("unresolved", ds.unresolvedRefs);
         Stats s = stats(ds);
         j.key("stats").startObj();
@@ -681,13 +685,14 @@ public final class LineageService {
             if (!focus.comment.isEmpty()) sb.append("- 说明：").append(focus.comment).append("\n");
             sb.append("- 上游对象：").append(up.size()).append("，下游对象：").append(down.size()).append("\n\n");
             sb.append("| 上游 | 下游 | 类型 | 来源 |\n|---|---|---|---|\n");
-            for (Model.Relation r : rows) sb.append("| ").append(r.from).append(" | ").append(r.to).append(" | ").append(r.type).append(" | ").append(r.sourceKind).append(" |\n");
+            for (Model.Relation r : rows) sb.append("| ").append(mdCell(r.from)).append(" | ").append(mdCell(r.to)).append(" | ").append(mdCell(r.type)).append(" | ").append(mdCell(r.sourceKind)).append(" |\n");
             if ("mermaid".equals(format)) {
                 sb.append("\n```mermaid\nflowchart LR\n");
+                Map<String, String> ids = new LinkedHashMap<>();
                 for (Model.Relation r : rows) {
-                    String a = "N" + Math.abs(Sql.normalizeKey(r.from).hashCode());
-                    String b = "N" + Math.abs(Sql.normalizeKey(r.to).hashCode());
-                    sb.append("  ").append(a).append("[\"").append(Sql.shortName(r.from)).append("\"] -->|").append(r.type).append("| ").append(b).append("[\"").append(Sql.shortName(r.to)).append("\"]\n");
+                    String a = mermaidId(ids, "N", Sql.normalizeKey(r.from));
+                    String b = mermaidId(ids, "N", Sql.normalizeKey(r.to));
+                    sb.append("  ").append(a).append("[\"").append(mermaidLabel(Sql.shortName(r.from))).append("\"] -->|").append(mermaidLabel(r.type)).append("| ").append(b).append("[\"").append(mermaidLabel(Sql.shortName(r.to))).append("\"]\n");
                 }
                 sb.append("```\n");
             }
@@ -719,11 +724,12 @@ public final class LineageService {
         if ("xls".equals(format)) return fieldXls(focus, rows);
         if ("mermaid".equals(format)) {
             StringBuilder sb = new StringBuilder("```mermaid\nflowchart LR\n");
+            Map<String, String> ids = new LinkedHashMap<>();
             for (Model.ColumnRelation cr : rows) {
-                String a = "F" + Math.abs((cr.fromTable + cr.fromColumn).hashCode());
-                String b = "F" + Math.abs((cr.toTable + cr.toColumn).hashCode());
-                sb.append("  ").append(a).append("[\"").append(Sql.shortName(cr.fromTable)).append(".").append(cr.fromColumn).append("\"]")
-                        .append(" --> ").append(b).append("[\"").append(Sql.shortName(cr.toTable)).append(".").append(cr.toColumn).append("\"]\n");
+                String a = mermaidId(ids, "F", cr.fromTable.toUpperCase() + "#" + cr.fromColumn.toUpperCase());
+                String b = mermaidId(ids, "F", cr.toTable.toUpperCase() + "#" + cr.toColumn.toUpperCase());
+                sb.append("  ").append(a).append("[\"").append(mermaidLabel(Sql.shortName(cr.fromTable) + "." + cr.fromColumn)).append("\"]")
+                        .append(" --> ").append(b).append("[\"").append(mermaidLabel(Sql.shortName(cr.toTable) + "." + cr.toColumn)).append("\"]\n");
             }
             sb.append("```\n");
             return sb.toString();
@@ -734,8 +740,33 @@ public final class LineageService {
     private static String csv(String s) {
         if (s == null) return "";
         String v = s.replace("\r", " ").replace("\n", " ");
+        // 防 CSV 公式注入：以 = + - @（可带前导空白）开头的单元格加单引号前缀，Excel 不再当公式执行
+        String trimmed = v.replaceFirst("^\\s+", "");
+        if (!trimmed.isEmpty() && "=+-@".indexOf(trimmed.charAt(0)) >= 0) v = "'" + v;
         if (v.contains(",") || v.contains("\"")) return "\"" + v.replace("\"", "\"\"") + "\"";
         return v;
+    }
+
+    /** Mermaid 节点 id 用顺序编号，避免 hashCode 碰撞与负数边角。 */
+    private static String mermaidId(Map<String, String> ids, String prefix, String key) {
+        String id = ids.get(key);
+        if (id == null) {
+            id = prefix + (ids.size() + 1);
+            ids.put(key, id);
+        }
+        return id;
+    }
+
+    /** Mermaid 标签转义：引号、竖线、换行会破坏语法。 */
+    private static String mermaidLabel(String s) {
+        if (s == null) return "";
+        return s.replace("\"", "#quot;").replace("|", "#124;")
+                .replace("\r", " ").replace("\n", " ");
+    }
+
+    private static String mdCell(String s) {
+        if (s == null) return "";
+        return s.replace("|", "\\|").replace("\r", " ").replace("\n", " ");
     }
 
     private static String tableXls(Model.Table focus, List<Model.Relation> rows) {

@@ -15,12 +15,18 @@ import java.nio.charset.CharacterCodingException;
 import java.nio.charset.Charset;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Semaphore;
 
 /** 上传解析 + 查询 + 导出 API。 */
 public class ApiServlet extends HttpServlet {
 
     private static final long MAX_BYTES = 200L * 1024 * 1024;
+    /** 同时进行的上传解析上限，避免并发大文件把内存打爆；超限返回 429 请稍后重试。 */
+    private static final Semaphore UPLOAD_PERMITS = new Semaphore(2);
+    private static final Object DEMO_LOCK = new Object();
 
     @Override
     protected void doGet(HttpServletRequest req, HttpServletResponse resp) throws ServletException, IOException {
@@ -35,6 +41,7 @@ public class ApiServlet extends HttpServlet {
                 Json j = new Json().startObj().kv("ok", true);
                 j.key("datasets").startArr();
                 for (Model.Dataset d : DatasetStore.list()) {
+                    if (!owns(req, d.id)) continue;
                     LineageService.Stats s = LineageService.stats(d);
                     j.startObj();
                     j.kv("id", d.id);
@@ -50,9 +57,10 @@ public class ApiServlet extends HttpServlet {
                 return;
             }
 
-            Model.Dataset ds = DatasetStore.get(dsId);
+            Model.Dataset ds = owns(req, dsId) ? DatasetStore.get(dsId) : null;
             if (ds == null) {
-                writeJson(resp, new Json().startObj().kv("ok", false)
+                // 不区分“不存在”与“无权访问”，避免被枚举探测
+                writeJson(resp, 404, new Json().startObj().kv("ok", false)
                         .kv("error", "数据集不存在或已失效，请重新上传 DB2LOOK 文件").endObj().toString());
                 return;
             }
@@ -75,6 +83,7 @@ public class ApiServlet extends HttpServlet {
             if ("/sql".equals(path)) {
                 Model.Table t = ds.table(req.getParameter("name"));
                 resp.setContentType("text/plain;charset=UTF-8");
+                resp.setHeader("X-Content-Type-Options", "nosniff");
                 resp.getWriter().write(t == null ? "" : t.sql);
                 return;
             }
@@ -82,9 +91,10 @@ public class ApiServlet extends HttpServlet {
                 handleExport(req, resp, ds);
                 return;
             }
-            writeJson(resp, new Json().startObj().kv("ok", false).kv("error", "未知接口：" + path).endObj().toString());
+            writeJson(resp, 404, new Json().startObj().kv("ok", false).kv("error", "未知接口：" + path).endObj().toString());
         } catch (Exception ex) {
-            writeJson(resp, new Json().startObj().kv("ok", false).kv("error", "服务异常：" + ex.getMessage()).endObj().toString());
+            log("API 处理异常", ex);
+            writeJson(resp, 500, new Json().startObj().kv("ok", false).kv("error", "服务异常，请查看服务端日志").endObj().toString());
         }
     }
 
@@ -92,16 +102,37 @@ public class ApiServlet extends HttpServlet {
     protected void doPost(HttpServletRequest req, HttpServletResponse resp) throws ServletException, IOException {
         String path = req.getPathInfo() == null ? "" : req.getPathInfo();
         if (!"/upload".equals(path)) {
-            writeJson(resp, new Json().startObj().kv("ok", false).kv("error", "未知接口").endObj().toString());
+            writeJson(resp, 404, new Json().startObj().kv("ok", false).kv("error", "未知接口").endObj().toString());
             return;
         }
+        if (!UPLOAD_PERMITS.tryAcquire()) {
+            writeJson(resp, 429, new Json().startObj().kv("ok", false)
+                    .kv("error", "当前上传解析任务较多，请稍后重试").endObj().toString());
+            return;
+        }
+        try {
+            handleUpload(req, resp);
+        } finally {
+            UPLOAD_PERMITS.release();
+        }
+    }
+
+    private void handleUpload(HttpServletRequest req, HttpServletResponse resp) throws IOException {
         req.setCharacterEncoding("UTF-8");
         byte[] bytes;
         String fileName = "uploaded.db2look.sql";
         String contentType = req.getContentType() == null ? "" : req.getContentType().toLowerCase();
         try {
             if (contentType.contains("multipart/")) {
-                Part part = req.getPart("file");
+                Part part;
+                try {
+                    part = req.getPart("file");
+                } catch (Exception ex) {
+                    // 容器层 multipart 上限（web.xml）触发时 getPart 抛异常
+                    writeJson(resp, 413, new Json().startObj().kv("ok", false)
+                            .kv("error", "文件超过 200MB 限制").endObj().toString());
+                    return;
+                }
                 if (part == null) throw new IllegalArgumentException("缺少文件域 file");
                 bytes = readAll(part.getInputStream(), MAX_BYTES);
                 String submitted = part.getSubmittedFileName();
@@ -116,23 +147,28 @@ public class ApiServlet extends HttpServlet {
             if (bytes.length == 0) throw new IllegalArgumentException("文件为空");
             String encoding = detectEncoding(bytes);
             String text = new String(bytes, Charset.forName(encoding));
+            long byteSize = bytes.length;
+            bytes = null; // 尽早释放原始字节数组，降低解析期峰值内存
             if (text.startsWith("\uFEFF")) text = text.substring(1);
 
             long t0 = System.currentTimeMillis();
             Model.Dataset ds = new Model.Dataset();
-            ds.id = Long.toHexString(System.currentTimeMillis()) + UUID.randomUUID().toString().substring(0, 6);
+            ds.id = UUID.randomUUID().toString();
             ds.fileName = fileName;
-            ds.size = bytes.length;
+            ds.size = byteSize;
             ds.encoding = encoding;
             ds.parseMs = 0;
             try {
                 new Db2LookParser(text, ds).parse();
             } catch (Throwable err) {
-                throw new IllegalStateException("解析失败：" + err.getMessage(), err);
+                log("解析失败：" + fileName, err);
+                writeJson(resp, 422, new Json().startObj().kv("ok", false)
+                        .kv("error", "解析失败，请确认文件是 db2look 导出的 DDL").endObj().toString());
+                return;
             }
             ds.parseMs = System.currentTimeMillis() - t0;
             DatasetStore.put(ds);
-            req.getSession(true).setAttribute("ds", ds.id);
+            markOwned(req, ds.id);
 
             Json j = new Json().startObj().kv("ok", true);
             j.kv("id", ds.id);
@@ -142,22 +178,51 @@ public class ApiServlet extends HttpServlet {
             j.kv("parseMs", ds.parseMs);
             j.kv("objects", ds.objects.size());
             j.kv("statements", ds.statementCount);
+            j.kv("skippedStatements", ds.skippedStatements);
             j.kv("warnings", ds.warnings.size());
             j.endObj();
             writeJson(resp, j.toString());
         } catch (IllegalArgumentException ex) {
-            writeJson(resp, new Json().startObj().kv("ok", false).kv("error", ex.getMessage()).endObj().toString());
+            int status = ex.getMessage() != null && ex.getMessage().contains("超过") ? 413 : 400;
+            writeJson(resp, status, new Json().startObj().kv("ok", false).kv("error", ex.getMessage()).endObj().toString());
         } catch (Throwable ex) {
-            writeJson(resp, new Json().startObj().kv("ok", false).kv("error", "解析失败：" + ex.getMessage()).endObj().toString());
+            log("上传处理异常", ex);
+            writeJson(resp, 500, new Json().startObj().kv("ok", false).kv("error", "服务异常，请查看服务端日志").endObj().toString());
+        }
+    }
+
+    /** 数据集归属：demo 所有人可访问；上传的数据集仅归上传它的 session。 */
+    @SuppressWarnings("unchecked")
+    private static boolean owns(HttpServletRequest req, String dsId) {
+        if (dsId == null) return false;
+        if ("demo".equals(dsId)) return true;
+        javax.servlet.http.HttpSession session = req.getSession(false);
+        if (session == null) return false;
+        Object v = session.getAttribute("dsIds");
+        return v instanceof Set && ((Set<String>) v).contains(dsId);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void markOwned(HttpServletRequest req, String dsId) {
+        javax.servlet.http.HttpSession session = req.getSession(true);
+        synchronized (session) {
+            Object v = session.getAttribute("dsIds");
+            Set<String> ids = v instanceof Set ? (Set<String>) v : new HashSet<String>();
+            ids.add(dsId);
+            session.setAttribute("dsIds", ids);
+            session.setAttribute("ds", dsId);
         }
     }
 
     private void handleDemo(HttpServletRequest req, HttpServletResponse resp) throws IOException {
         Model.Dataset demo = DatasetStore.get("demo");
         if (demo == null) {
+          synchronized (DEMO_LOCK) {
+            demo = DatasetStore.get("demo");
+            if (demo == null) {
             try (InputStream in = getServletContext().getResourceAsStream("/demo/sample.db2look.sql")) {
                 if (in == null) {
-                    writeJson(resp, new Json().startObj().kv("ok", false).kv("error", "示例文件缺失").endObj().toString());
+                    writeJson(resp, 500, new Json().startObj().kv("ok", false).kv("error", "示例文件缺失").endObj().toString());
                     return;
                 }
                 byte[] bytes = readAll(in, 10 * 1024 * 1024);
@@ -172,8 +237,10 @@ public class ApiServlet extends HttpServlet {
                 demo.parseMs = System.currentTimeMillis() - t0;
                 DatasetStore.put(demo);
             }
+            }
+          }
         }
-        req.getSession(true).setAttribute("ds", demo.id);
+        markOwned(req, demo.id);
         Json j = new Json().startObj().kv("ok", true);
         j.kv("id", demo.id);
         j.kv("fileName", demo.fileName);
@@ -234,6 +301,11 @@ public class ApiServlet extends HttpServlet {
     }
 
     private static void writeJson(HttpServletResponse resp, String json) throws IOException {
+        writeJson(resp, 200, json);
+    }
+
+    private static void writeJson(HttpServletResponse resp, int status, String json) throws IOException {
+        resp.setStatus(status);
         resp.setCharacterEncoding("UTF-8");
         resp.setContentType("application/json;charset=UTF-8");
         resp.setHeader("Cache-Control", "no-store");
@@ -247,31 +319,35 @@ public class ApiServlet extends HttpServlet {
         long total = 0;
         while ((n = in.read(buf)) >= 0) {
             total += n;
-            if (total > limit) throw new IllegalArgumentException("文件超过 200MB 限制");
+            if (total > limit) throw new IllegalArgumentException("文件超过 " + (limit / 1024 / 1024) + "MB 限制");
             bos.write(buf, 0, n);
         }
         return bos.toByteArray();
     }
 
-    /** 优先 UTF-8，非法字节则按 GB18030（兼容 GBK/GB2312）解码。 */
+    /** 优先 UTF-8，非法字节则按 GB18030（兼容 GBK/GB2312）解码。只采样前 64KB，避免大文件全量校验。 */
     public static String detectEncoding(byte[] b) {
         if (b.length >= 3 && (b[0] & 0xFF) == 0xEF && (b[1] & 0xFF) == 0xBB && (b[2] & 0xFF) == 0xBF) return "UTF-8";
+        int sampleLen = Math.min(b.length, 64 * 1024);
+        // 采样边界可能截断多字节字符，失败时逐字节回退重试
+        for (int trim = 0; trim <= 3 && sampleLen - trim > 0; trim++) {
+            if (decodesStrictly(b, sampleLen - trim, StandardCharsets.UTF_8)) return "UTF-8";
+        }
+        for (int trim = 0; trim <= 3 && sampleLen - trim > 0; trim++) {
+            if (decodesStrictly(b, sampleLen - trim, Charset.forName("GB18030"))) return "GB18030";
+        }
+        return "UTF-8";
+    }
+
+    private static boolean decodesStrictly(byte[] b, int len, Charset charset) {
         try {
-            StandardCharsets.UTF_8.newDecoder()
+            charset.newDecoder()
                     .onMalformedInput(CodingErrorAction.REPORT)
                     .onUnmappableCharacter(CodingErrorAction.REPORT)
-                    .decode(ByteBuffer.wrap(b));
-            return "UTF-8";
+                    .decode(ByteBuffer.wrap(b, 0, len));
+            return true;
         } catch (CharacterCodingException ex) {
-            try {
-                Charset.forName("GB18030").newDecoder()
-                        .onMalformedInput(CodingErrorAction.REPORT)
-                        .onUnmappableCharacter(CodingErrorAction.REPORT)
-                        .decode(ByteBuffer.wrap(b));
-                return "GB18030";
-            } catch (CharacterCodingException e2) {
-                return "UTF-8";
-            }
+            return false;
         }
     }
 }

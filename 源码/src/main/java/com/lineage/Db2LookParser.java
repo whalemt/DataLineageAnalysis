@@ -38,10 +38,11 @@ public final class Db2LookParser {
             try {
                 parseStatement(tokens, text, span[0]);
             } catch (RuntimeException ex) {
+                ds.addSkipped("解析异常");
                 ds.warnings.add("语句解析异常（已跳过）：" + ex.getMessage());
             }
         }
-        ds.sqlText = sql;
+        // 不保留整份 SQL 原文，避免大文件常驻内存（对象级 SQL 已存于各 Table.sql）
     }
 
     private void parseStatement(List<Sql.Token> t, String text, int offset) {
@@ -53,13 +54,14 @@ public final class Db2LookParser {
                 Sql.Token tk = t.get(k);
                 if (tk.isWord("MATERIALIZED")) { materialized = true; k++; continue; }
                 if (tk.isWord("TABLE") || tk.isWord("VIEW") || tk.isWord("PROCEDURE") || tk.isWord("FUNCTION")) break;
-                if (tk.isWord("INDEX") || tk.isWord("SEQUENCE") || tk.isWord("TRIGGER") || tk.isWord("SCHEMA")
-                        || tk.isWord("DATABASE") || tk.isWord("TABLESPACE") || tk.isWord("BUFFERPOOL")) return;
-                if (tk.isWord("UNIQUE")) { k++; continue; }
-                if (tk.isWord("GLOBAL") || tk.isWord("TEMPORARY") || tk.isWord("VOLATILE") || tk.isWord("OR") || tk.isWord("REPLACE")) { k++; continue; }
-                k++;
+                if (tk.isWord("UNIQUE") || tk.isWord("GLOBAL") || tk.isWord("TEMPORARY") || tk.isWord("VOLATILE")
+                        || tk.isWord("OR") || tk.isWord("REPLACE")) { k++; continue; }
+                break;
             }
-            if (k >= t.size()) return;
+            if (k >= t.size()) {
+                ds.addSkipped("CREATE");
+                return;
+            }
             Sql.Token kind = t.get(k);
             if (kind.isWord("TABLE")) {
                 parseCreateTable(t, k, text, materialized);
@@ -67,6 +69,9 @@ public final class Db2LookParser {
                 parseCreateView(t, k, text);
             } else if (kind.isWord("PROCEDURE") || kind.isWord("FUNCTION")) {
                 parseRoutine(t, k, text, kind.up);
+            } else {
+                // INDEX / TRIGGER / SEQUENCE / ALIAS / SCHEMA 等暂不解析血缘，计入跳过统计让盲区可见
+                ds.addSkipped("CREATE " + kind.up);
             }
             return;
         }
@@ -80,7 +85,10 @@ public final class Db2LookParser {
         }
         if (first.isWord("INSERT") && t.size() > 2 && t.get(1).isWord("INTO")) {
             parseInsert(t, 2, text);
+            return;
         }
+        // MERGE / UPDATE / DELETE / GRANT / SET 等暂不解析，计入跳过统计
+        ds.addSkipped(first.up);
     }
 
     // ---------------------------------------------------------------- CREATE TABLE

@@ -19,9 +19,9 @@
         <servlet-name>lineageApi</servlet-name>
         <servlet-class>com.lineage.ApiServlet</servlet-class>
         <multipart-config>
-            <max-file-size>-1</max-file-size>
-            <max-request-size>-1</max-request-size>
-            <file-size-threshold>0</file-size-threshold>
+            <max-file-size>209715200</max-file-size><!-- 200MB -->
+            <max-request-size>220200960</max-request-size><!-- 210MB -->
+            <file-size-threshold>1048576</file-size-threshold><!-- 1MB -->
         </multipart-config>
     </servlet>
     <servlet-mapping>
