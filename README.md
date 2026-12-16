@@ -16,7 +16,7 @@
 - **影响分析**：任意对象/字段的 N 层上下游、全部使用位置与原始 SQL 证据。
 - **导出**：表级 CSV / Excel、字段级 Excel、Markdown、Mermaid、PDF（浏览器打印）。
 
-> 界面页头显示当前构建版本 `v2026-12-15a · 第一批加固`。服务端已统一返回 `Cache-Control: no-store`，前端资源带 `?v=` 参数；如果页头没有这个标记，说明打开的仍是旧页面，刷新或新开标签页即可。
+> 界面页头显示当前构建版本 `v2026-12-16a · 动态SQL与DML血缘`。服务端已统一返回 `Cache-Control: no-store`，前端资源带 `?v=` 参数；如果页头没有这个标记，说明打开的仍是旧页面，刷新或新开标签页即可。
 
 ## 交付物
 
@@ -115,12 +115,13 @@ ODS.ODS_LN_LOAN_ACCT
 | 约束 | `ALTER TABLE ... ADD CONSTRAINT` 主键/外键、`COMMENT ON TABLE/COLUMN` |
 | 视图 | `CREATE VIEW`（含显式列清单、UNION/UNION ALL 分支、嵌套子查询、JOIN） |
 | MQT / CTAS | `CREATE TABLE ... AS SELECT`、`DATA INITIALLY DEFERRED`、`REFRESH` 后缀 |
-| 写入 | `INSERT INTO ... SELECT`、存储过程/函数体内的多条 INSERT |
+| 写入 | `INSERT INTO ... SELECT`、`UPDATE`（含 FROM/标量子查询）、`DELETE`、`MERGE`（含派生表 USING）、存储过程/函数体与触发器体内的静态 DML |
+| 动态 SQL | `EXECUTE IMMEDIATE`、`PREPARE`/`EXECUTE`、动态游标、动态 DDL：字符串字面量/变量跟踪/常量拼接可静态还原并解析内层 SQL（边标记 `DYNAMIC_SQL`）；含变量拼接时从字面量片段部分提取表级边（`DYNAMIC_SQL_PARTIAL`）；无法识别的计入解析报告“未解析动态 SQL”统计。案例见 `sample-dynamic.sql` |
 | 字段映射 | SELECT 列表、别名、表达式、聚合、`CAST`、`CASE`、`COALESCE`、`*` 与 `T.*` 展开 |
 | 条件 | `WHERE` / `HAVING` 记为 FILTER；`JOIN ON` 与外键记为 JOIN |
 | 语句切分 | 识别字符串、双引号标识符、注释；存储过程 `BEGIN...END` 体内的分号不切分 |
 
-**已知边界**：不解析动态 SQL、`EXECUTE IMMEDIATE`、递归 CTE 内的字段级映射；CTE 作为临时结果跳过；MERGE / UPDATE / DELETE / 触发器等暂不支持的语句会在解析报告中按类型统计“跳过语句”数量，让未纳入分析的血缘可见；未在 DB2LOOK 中定义的外部对象会以 EXTERNAL 节点呈现并在解析报告中计数。
+**已知边界**：动态 SQL 中表名/列名本身来自变量或参数、或字符串由函数/过程外赋值时无法还原，只做部分提取或计入“未解析动态 SQL”统计；递归 CTE 的字段级映射仍不完整；歧义的无限定列（多个来源表同名列）不生成字段边以免假血缘；索引/别名/授权等暂不支持的语句会在解析报告中按类型统计“跳过语句”数量；未在 DB2LOOK 中定义的外部对象会以 EXTERNAL 节点呈现并在解析报告中计数。
 
 ## 界面
 

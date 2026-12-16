@@ -999,6 +999,7 @@
     $('#reportBody').innerHTML = `<div class="report-grid">` +
       cell('解析语句', fmt(meta.statementCount)) +
       cell('跳过语句', fmt(meta.skippedStatements || 0)) +
+      cell('动态 SQL', fmt(meta.dynamicSqlStatements || 0)) +
       cell('对象总数', fmt(s.objects)) +
       cell('表', fmt(s.tables)) +
       cell('视图', fmt(s.views)) +
@@ -1012,7 +1013,8 @@
       cell('文件编码', esc(meta.encoding || 'UTF-8')) +
       `</div>` +
       `<div class="kv-card" style="margin-bottom:14px"><h4>解析口径</h4><div class="kv-list">` +
-      `<div>表级血缘</div><div>CREATE VIEW / MQT / CREATE TABLE AS / INSERT INTO ... SELECT / ALTER TABLE 外键</div>` +
+      `<div>表级血缘</div><div>CREATE VIEW / MQT / CREATE TABLE AS / INSERT INTO ... SELECT / UPDATE / DELETE / MERGE / 触发器 / 动态 SQL / ALTER TABLE 外键</div>` +
+      `<div>动态 SQL</div><div>${fmt(meta.dynamicSqlStatements || 0)} 条：完整还原 ${fmt(meta.dynamicSqlResolved || 0)}、部分提取 ${fmt(meta.dynamicSqlPartial || 0)}、未解析 ${fmt(meta.dynamicSqlUnresolved || 0)}（未解析部分血缘未纳入分析）</div>` +
       `<div>字段级血缘</div><div>SELECT 列表（含别名、表达式、聚合函数、CASE、COALESCE）、* 展开、视图列清单映射</div>` +
       `<div>条件依赖</div><div>WHERE / HAVING 记为 FILTER；JOIN ON 与外键记为 JOIN</div>` +
       `<div>字段覆盖率</div><div>存在上游 DATA 映射的目标字段 / 全部字段（含视图与维表）</div>` +
