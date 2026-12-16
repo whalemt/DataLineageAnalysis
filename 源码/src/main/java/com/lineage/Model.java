@@ -108,8 +108,16 @@ public final class Model {
         public int statementCount;
         /** 未解析（跳过）语句数：MERGE/UPDATE/DELETE/触发器等当前不支持的语句，让盲区在报告中可见。 */
         public int skippedStatements;
-        /** 跳过语句按类型计数，如 MERGE、CREATE TRIGGER。 */
+        /** 跳过语句按类型计数，如 CREATE INDEX、GRANT。 */
         public Map<String, Integer> skippedByType = new LinkedHashMap<>();
+        /** 动态 SQL 语句数（EXECUTE IMMEDIATE / PREPARE / 动态游标）。 */
+        public int dynamicSqlStatements;
+        /** 动态 SQL 中字符串可静态还原并完整解析内层 SQL 的数量。 */
+        public int dynamicSqlResolved;
+        /** 动态 SQL 中含变量拼接、只能从字面量片段部分提取表级血缘的数量。 */
+        public int dynamicSqlPartial;
+        /** 动态 SQL 中无法识别任何表、血缘未纳入的数量（可见性统计，不静默丢弃）。 */
+        public int dynamicSqlUnresolved;
         public Map<String, Table> objects = new LinkedHashMap<>();
         public Map<String, List<Table>> byShortName = new LinkedHashMap<>();
         public List<Relation> relations = new ArrayList<>();

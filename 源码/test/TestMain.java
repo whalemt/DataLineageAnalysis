@@ -31,6 +31,8 @@ public class TestMain {
     public static void main(String[] args) throws Exception {
         testSampleGolden(args[0]);
         testSkippedStatements();
+        testDynamicSql();
+        testDmlAndCte();
         testExportEscaping();
         testEncodingDetect();
         testDatasetStoreLru();
@@ -63,7 +65,7 @@ public class TestMain {
                 Math.abs(s.coverage - 52.29) < 0.01);
     }
 
-    /** MERGE/UPDATE/DELETE/触发器等暂不支持的语句必须计入跳过统计，让盲区可见。 */
+    /** 仍不支持的语句（索引/别名/授权）必须计入跳过统计；MERGE/UPDATE/DELETE/触发器已解析血缘。 */
     private static void testSkippedStatements() {
         String sql =
                 "CREATE TABLE S.A (ID INTEGER, AMT DECIMAL(10,2));\n"
@@ -81,17 +83,78 @@ public class TestMain {
         Model.Dataset ds = new Model.Dataset();
         ds.id = "skipped";
         new Db2LookParser(sql, ds).parse();
-        checkEq("skipped total", 7, ds.skippedStatements);
-        checkEq("skipped MERGE", 1, count(ds, "MERGE"));
-        checkEq("skipped UPDATE", 1, count(ds, "UPDATE"));
-        checkEq("skipped DELETE", 1, count(ds, "DELETE"));
-        checkEq("skipped CREATE TRIGGER", 1, count(ds, "CREATE TRIGGER"));
+        checkEq("skipped total", 3, ds.skippedStatements);
         checkEq("skipped CREATE INDEX", 1, count(ds, "CREATE INDEX"));
         checkEq("skipped CREATE ALIAS", 1, count(ds, "CREATE ALIAS"));
         checkEq("skipped GRANT", 1, count(ds, "GRANT"));
+        check("merge lineage parsed", hasRel(ds, "S.A", "S.B", "MERGE"));
+        check("update scalar subquery lineage", hasCol(ds, "S.A", "AMT", "S.B", "AMT"));
+        check("trigger lineage parsed", hasRel(ds, "S.A", "S.TRG", "TRIGGER")
+                && hasCol(ds, "S.A", "ID", "S.B", "ID"));
         String json = LineageService.datasetJson(ds, false);
-        check("datasetJson exposes skipped", json.contains("\"skippedStatements\":7")
-                && json.contains("\"MERGE\":1"));
+        check("datasetJson exposes skipped", json.contains("\"skippedStatements\":3")
+                && json.contains("\"GRANT\":1"));
+    }
+
+    private static boolean hasRel(Model.Dataset ds, String from, String to, String kind) {
+        for (Model.Relation r : ds.relations) {
+            if (r.from.equalsIgnoreCase(from) && r.to.equalsIgnoreCase(to)
+                    && (kind == null || kind.equals(r.sourceKind))) return true;
+        }
+        return false;
+    }
+
+    private static boolean hasCol(Model.Dataset ds, String ft, String fc, String tt, String tc) {
+        for (Model.ColumnRelation r : ds.columnRelations) {
+            if (r.fromTable.equalsIgnoreCase(ft) && r.fromColumn.equalsIgnoreCase(fc)
+                    && r.toTable.equalsIgnoreCase(tt) && r.toColumn.equalsIgnoreCase(tc)) return true;
+        }
+        return false;
+    }
+
+    /** 动态 SQL：字面量还原、变量跟踪、常量拼接、变量拼接部分提取、未知表名未解析、游标、动态 DDL。 */
+    private static void testDynamicSql() throws Exception {
+        String sql = new String(Files.readAllBytes(Paths.get("../sample-dynamic.sql")), "UTF-8");
+        Model.Dataset ds = new Model.Dataset();
+        ds.id = "dynamic";
+        new Db2LookParser(sql, ds).parse();
+        checkEq("dynamic statements", 7, ds.dynamicSqlStatements);
+        checkEq("dynamic resolved", 5, ds.dynamicSqlResolved);
+        checkEq("dynamic partial", 1, ds.dynamicSqlPartial);
+        checkEq("dynamic unresolved", 1, ds.dynamicSqlUnresolved);
+        check("dynamic insert lineage", hasRel(ds, "DYN.SRC_ORDER", "DYN.DST_ORDER", "DYNAMIC_SQL")
+                && hasCol(ds, "DYN.SRC_ORDER", "AMT", "DYN.DST_ORDER", "AMT"));
+        check("dynamic partial lineage", hasRel(ds, "DYN.SRC_ORDER", "DYN.DST_SUMMARY", "DYNAMIC_SQL_PARTIAL"));
+        check("dynamic cursor reads", hasRel(ds, "DYN.SRC_ORDER", "DYN.SP_DYN_CURSOR", "DYNAMIC_SQL"));
+        check("dynamic ddl lineage", hasRel(ds, "DYN.SRC_ORDER", "DYN.DST_SNAPSHOT", "DYNAMIC_SQL")
+                && hasCol(ds, "DYN.SRC_ORDER", "AMT", "DYN.DST_SNAPSHOT", "AMT"));
+        check("procedure static dml", hasCol(ds, "DYN.SRC_ORDER", "STATUS", "DYN.DST_ORDER", "STATUS"));
+        check("trigger values lineage", hasRel(ds, "DYN.SRC_ORDER", "DYN.AUDIT_LOG", "TRIGGER")
+                && hasCol(ds, "DYN.SRC_ORDER", "ORDER_ID", "DYN.AUDIT_LOG", "ORDER_ID"));
+        String json = LineageService.datasetJson(ds, false);
+        check("datasetJson exposes dynamic", json.contains("\"dynamicSqlStatements\":7")
+                && json.contains("\"dynamicSqlUnresolved\":1"));
+    }
+
+    /** CTE/派生表列展开、歧义列不造假边、标量子查询真实引用。 */
+    private static void testDmlAndCte() {
+        String sql =
+                "CREATE TABLE S.A (ID INTEGER, AMT DECIMAL(10,2));\n"
+                + "CREATE TABLE S.B (ID INTEGER, AMT DECIMAL(10,2));\n"
+                + "CREATE VIEW S.V_CTE AS WITH agg AS (SELECT ID, SUM(AMT) AS total FROM S.A GROUP BY ID) "
+                + "SELECT ID, total AS TOTAL FROM agg;\n"
+                + "CREATE VIEW S.V_DER AS SELECT d.ID, d.total AS TOTAL FROM "
+                + "(SELECT ID, SUM(AMT) AS total FROM S.A GROUP BY ID) d;\n"
+                + "CREATE VIEW S.V_AMB AS SELECT AMT FROM S.A JOIN S.B ON S.A.ID = S.B.ID;\n"
+                + "CREATE VIEW S.V_SCALAR AS SELECT A.ID, (SELECT MAX(B.AMT) FROM S.B B WHERE B.ID = A.ID) AS MAX_AMT FROM S.A A;\n";
+        Model.Dataset ds = new Model.Dataset();
+        ds.id = "cte";
+        new Db2LookParser(sql, ds).parse();
+        check("cte column expanded", hasCol(ds, "S.A", "AMT", "S.V_CTE", "TOTAL"));
+        check("derived column expanded", hasCol(ds, "S.A", "AMT", "S.V_DER", "TOTAL"));
+        check("ambiguous column no false edge", !hasCol(ds, "S.A", "AMT", "S.V_AMB", "AMT")
+                && !hasCol(ds, "S.B", "AMT", "S.V_AMB", "AMT"));
+        check("scalar subquery real ref", hasCol(ds, "S.B", "AMT", "S.V_SCALAR", "MAX_AMT"));
     }
 
     private static int count(Model.Dataset ds, String type) {

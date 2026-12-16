@@ -24,6 +24,7 @@ public final class LineageService {
         public int views;
         public int mqts;
         public int procedures;
+        public int triggers;
         public int columns;
         public int mappedColumns;
         public double coverage;
@@ -39,6 +40,7 @@ public final class LineageService {
         for (Model.Table t : ds.objects.values()) {
             s.objects++;
             if ("PROCEDURE".equals(t.type)) { s.procedures++; continue; }
+            if ("TRIGGER".equals(t.type)) { s.triggers++; continue; }
             s.columns += t.columns.size();
             if ("VIEW".equals(t.type)) s.views++;
             else if ("MQT".equals(t.type)) s.mqts++;
@@ -70,6 +72,10 @@ public final class LineageService {
         j.key("skippedByType").startObj();
         for (Map.Entry<String, Integer> e : ds.skippedByType.entrySet()) j.kv(e.getKey(), e.getValue());
         j.endObj();
+        j.kv("dynamicSqlStatements", ds.dynamicSqlStatements);
+        j.kv("dynamicSqlResolved", ds.dynamicSqlResolved);
+        j.kv("dynamicSqlPartial", ds.dynamicSqlPartial);
+        j.kv("dynamicSqlUnresolved", ds.dynamicSqlUnresolved);
         j.kv("unresolved", ds.unresolvedRefs);
         Stats s = stats(ds);
         j.key("stats").startObj();
@@ -78,6 +84,7 @@ public final class LineageService {
         j.kv("views", s.views);
         j.kv("mqts", s.mqts);
         j.kv("procedures", s.procedures);
+        j.kv("triggers", s.triggers);
         j.kv("columns", s.columns);
         j.kv("mappedColumns", s.mappedColumns);
         j.kv("coverage", Math.round(s.coverage * 100) / 100.0);
