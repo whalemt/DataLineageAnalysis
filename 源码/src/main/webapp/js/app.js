@@ -637,8 +637,10 @@
     renderSql(d);
     renderImpact(d);
     renderReport();
-    $('#tabColCount').textContent = d.columns ? d.columns.length : 0;
-    $('#tabUsageCount').textContent = d.usage ? d.usage.length : 0;
+    $('#tabColCount').textContent = d.columnsTruncated
+      ? `${d.columnsShown}/${d.columnsTotal}` : (d.columns ? d.columns.length : 0);
+    $('#tabUsageCount').textContent = d.usageTruncated
+      ? `${d.usageShown}/${d.usageTotal}` : (d.usage ? d.usage.length : 0);
   }
 
   // ------------------------------------------------------------ 统计卡 / 焦点
@@ -897,7 +899,8 @@
         `<button class="btn mini" data-copy-col="${esc(c.name)}" title="复制字段全名">复制</button></td>` +
         `</tr>`;
     }).join('');
-    tbody.innerHTML = rows;
+    tbody.innerHTML = rows + (d.columnsTruncated
+      ? `<tr><td colspan="9"><div class="empty-tip">字段共 ${fmt(d.columnsTotal)} 个，仅展示前 ${fmt(d.columnsShown)} 个（已截断）</div></td></tr>` : '');
     tbody.querySelectorAll('[data-col]').forEach(btn => {
       btn.addEventListener('click', () => {
         loadObject(d.name, btn.getAttribute('data-col'), 'fieldgraph');
@@ -932,7 +935,9 @@
       list.innerHTML = '<div class="empty-tip">暂无直接引用：该对象没有被视图、外键或存储过程引用</div>';
       return;
     }
-    list.innerHTML = d.usage.map(u => {
+    list.innerHTML = (d.usageTruncated
+      ? `<div class="empty-tip">使用位置共 ${fmt(d.usageTotal)} 处，仅展示前 ${fmt(d.usageShown)} 处（已截断）</div>` : '')
+      + d.usage.map(u => {
       const dirTxt = u.direction === 'up' ? '上游来源' : '下游使用';
       return `<div class="usage-item">` +
         `<div class="head">${badge(u.type)}<b class="clickable" data-jump="${esc(u.name)}">${esc(u.name)}</b>` +
@@ -953,7 +958,9 @@
       list.innerHTML = '<div class="empty-tip">没有可展示的 SQL 证据</div>';
       return;
     }
-    list.innerHTML = d.sql.map((s, i) => {
+    list.innerHTML = (d.sqlTruncated
+      ? `<div class="empty-tip">SQL 证据共 ${fmt(d.sqlTotal)} 份，仅展示前 ${fmt(d.sqlShown)} 份（已截断）</div>` : '')
+      + d.sql.map((s, i) => {
       return `<div class="sqlblock">` +
         `<div class="head">${badge(s.type)}<b>${esc(s.name)}</b>` +
         `<span class="small">${s.role === 'focus' ? '当前对象定义' : '关联对象定义'}</span>` +
@@ -969,8 +976,10 @@
 
   function renderImpact(d) {
     const imp = d.impact || { downstream: [], upstream: [] };
-    $('#impactDownCount').textContent = `共 ${fmt(imp.downstreamTotal || 0)} 个对象`;
-    $('#impactUpCount').textContent = `共 ${fmt(imp.upstreamTotal || 0)} 个对象`;
+    $('#impactDownCount').textContent = `共 ${fmt(imp.downstreamTotal || 0)} 个对象`
+      + (imp.downstreamTruncated ? `（仅展示前 ${fmt(imp.downstreamShown)} 个，已截断）` : '');
+    $('#impactUpCount').textContent = `共 ${fmt(imp.upstreamTotal || 0)} 个对象`
+      + (imp.upstreamTruncated ? `（仅展示前 ${fmt(imp.upstreamShown)} 个，已截断）` : '');
     renderImpactList($('#impactDown'), imp.downstream, '下游');
     renderImpactList($('#impactUp'), imp.upstream, '上游');
   }
@@ -1001,6 +1010,7 @@
       cell('跳过语句', fmt(meta.skippedStatements || 0)) +
       cell('动态 SQL', fmt(meta.dynamicSqlStatements || 0)) +
       cell('对象总数', fmt(s.objects)) +
+      (meta.objectsTruncated ? cell('对象列表', `展示 ${fmt(meta.objectsShown)}/${fmt(meta.objectsTotal)}（已截断，搜索仍覆盖全部）`) : '') +
       cell('表', fmt(s.tables)) +
       cell('视图', fmt(s.views)) +
       cell('MQT / 物化视图', fmt(s.mqts)) +
@@ -1013,7 +1023,7 @@
       cell('文件编码', esc(meta.encoding || 'UTF-8')) +
       `</div>` +
       `<div class="kv-card" style="margin-bottom:14px"><h4>解析口径</h4><div class="kv-list">` +
-      `<div>表级血缘</div><div>CREATE VIEW / MQT / CREATE TABLE AS / INSERT INTO ... SELECT / UPDATE / DELETE / MERGE / 触发器 / 动态 SQL / ALTER TABLE 外键</div>` +
+      `<div>表级血缘</div><div>CREATE VIEW / MQT / CREATE TABLE AS / INSERT ... SELECT（含省略 INTO）/ UPDATE / DELETE / MERGE / 触发器 / 动态 SQL / ALTER TABLE 外键与列变更 / 别名映射；两遍解析，引用顺序无关</div>` +
       `<div>动态 SQL</div><div>${fmt(meta.dynamicSqlStatements || 0)} 条：完整还原 ${fmt(meta.dynamicSqlResolved || 0)}、部分提取 ${fmt(meta.dynamicSqlPartial || 0)}、未解析 ${fmt(meta.dynamicSqlUnresolved || 0)}（未解析部分血缘未纳入分析）</div>` +
       `<div>字段级血缘</div><div>SELECT 列表（含别名、表达式、聚合函数、CASE、COALESCE）、* 展开、视图列清单映射</div>` +
       `<div>条件依赖</div><div>WHERE / HAVING 记为 FILTER；JOIN ON 与外键记为 JOIN</div>` +

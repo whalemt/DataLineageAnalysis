@@ -34,7 +34,78 @@ public final class LineageService {
         public int statements;
     }
 
+    /**
+     * 查询索引：解析后一次性构建（邻接、字段 in/out、统计、推荐焦点、搜索条目），
+     * 查询只读索引，不再每次全量扫描 relations/columnRelations 重建。
+     * 数据变更（register/addRelation/addColumnRelation/addPredicate）会置 dirty 触发重建。
+     */
+    private static final class Index {
+        Stats stats;
+        String suggest;
+        Map<String, List<String>> adjDown = new HashMap<>();
+        Map<String, List<String>> adjUp = new HashMap<>();
+        Map<String, List<Model.Relation>> relFrom = new HashMap<>();
+        Map<String, List<Model.Relation>> relTo = new HashMap<>();
+        Map<String, List<Model.ColumnRelation>> colIn = new HashMap<>();
+        Map<String, List<Model.ColumnRelation>> colOut = new HashMap<>();
+        Map<String, Integer> focusEdges = new HashMap<>();
+        Map<Model.Relation, Integer> relOrder = new java.util.IdentityHashMap<>();
+        Map<Model.ColumnRelation, Integer> crOrder = new java.util.IdentityHashMap<>();
+        List<Model.Table> tables = new ArrayList<>();
+    }
+
+    private static Index index(Model.Dataset ds) {
+        if (ds.queryIndex != null && !ds.queryIndexDirty) return (Index) ds.queryIndex;
+        Index idx = new Index();
+        idx.stats = buildStats(ds);
+        idx.tables.addAll(ds.objects.values());
+        Map<String, Set<String>> downSets = new HashMap<>();
+        Map<String, Set<String>> upSets = new HashMap<>();
+        Map<String, Integer> deg = new HashMap<>();
+        int order = 0;
+        for (Model.Relation r : ds.relations) {
+            idx.relOrder.put(r, order++);
+            String f = Sql.normalizeKey(r.from);
+            String t = Sql.normalizeKey(r.to);
+            idx.relFrom.computeIfAbsent(f, k -> new ArrayList<>()).add(r);
+            idx.relTo.computeIfAbsent(t, k -> new ArrayList<>()).add(r);
+            downSets.computeIfAbsent(f, k -> new LinkedHashSet<>()).add(t);
+            upSets.computeIfAbsent(t, k -> new LinkedHashSet<>()).add(f);
+            deg.merge(f, 1, Integer::sum);
+            deg.merge(t, 1, Integer::sum);
+            idx.focusEdges.merge(f, 1, Integer::sum);
+            if (!t.equals(f)) idx.focusEdges.merge(t, 1, Integer::sum);
+        }
+        for (Map.Entry<String, Set<String>> e : downSets.entrySet()) idx.adjDown.put(e.getKey(), new ArrayList<>(e.getValue()));
+        for (Map.Entry<String, Set<String>> e : upSets.entrySet()) idx.adjUp.put(e.getKey(), new ArrayList<>(e.getValue()));
+        order = 0;
+        for (Model.ColumnRelation cr : ds.columnRelations) {
+            idx.crOrder.put(cr, order++);
+            String f = cr.fromTable.toUpperCase() + "#" + cr.fromColumn.toUpperCase();
+            String t = cr.toTable.toUpperCase() + "#" + cr.toColumn.toUpperCase();
+            idx.colOut.computeIfAbsent(f, k -> new ArrayList<>()).add(cr);
+            idx.colIn.computeIfAbsent(t, k -> new ArrayList<>()).add(cr);
+        }
+        if (!ds.objects.isEmpty()) {
+            int best = -1;
+            for (Model.Table t : idx.tables) {
+                if ("PROCEDURE".equals(t.type)) continue;
+                int score = deg.getOrDefault(t.key, 0) * 10 + (("VIEW".equals(t.type) || "MQT".equals(t.type)) ? 12 : 0)
+                        + Math.min(t.columns.size(), 10);
+                if (score > best) { best = score; idx.suggest = t.display; }
+            }
+            if (idx.suggest == null) idx.suggest = ds.objects.values().iterator().next().display;
+        }
+        ds.queryIndex = idx;
+        ds.queryIndexDirty = false;
+        return idx;
+    }
+
     public static Stats stats(Model.Dataset ds) {
+        return index(ds).stats;
+    }
+
+    private static Stats buildStats(Model.Dataset ds) {
         Stats s = new Stats();
         Set<String> mapped = new HashSet<>();
         for (Model.Table t : ds.objects.values()) {
@@ -97,29 +168,13 @@ public final class LineageService {
         for (String w : ds.warnings) j.value(w);
         j.endArr();
 
-        // 推荐默认焦点：连接度最高的视图/表
-        String suggest = null;
-        if (!ds.objects.isEmpty()) {
-            Map<String, Integer> deg = new HashMap<>();
-            for (Model.Relation r : ds.relations) {
-                deg.merge(Sql.normalizeKey(r.from), 1, Integer::sum);
-                deg.merge(Sql.normalizeKey(r.to), 1, Integer::sum);
-            }
-            int best = -1;
-            for (Model.Table t : ds.objects.values()) {
-                if ("PROCEDURE".equals(t.type)) continue;
-                int score = deg.getOrDefault(t.key, 0) * 10 + (("VIEW".equals(t.type) || "MQT".equals(t.type)) ? 12 : 0)
-                        + Math.min(t.columns.size(), 10);
-                if (score > best) { best = score; suggest = t.display; }
-            }
-            if (suggest == null) suggest = ds.objects.values().iterator().next().display;
-        }
-        j.kv("suggest", suggest);
+        j.kv("suggest", index(ds).suggest);
 
         if (withObjects) {
             j.key("objects").startArr();
             int n = 0;
-            for (Model.Table t : ds.objects.values()) {
+            for (Model.Table t : index(ds).tables) {
+                if (n >= 5000) break;
                 j.startObj();
                 j.kv("name", t.display);
                 j.kv("type", t.type);
@@ -127,9 +182,12 @@ public final class LineageService {
                 j.kv("columns", t.columns.size());
                 j.kv("schema", t.schema);
                 j.endObj();
-                if (++n >= 5000) break;
+                n++;
             }
             j.endArr();
+            j.kv("objectsTotal", ds.objects.size());
+            j.kv("objectsShown", n);
+            j.kv("objectsTruncated", ds.objects.size() > n);
         }
         j.endObj();
         return j.toString();
@@ -180,7 +238,7 @@ public final class LineageService {
         j.kv("upstream", upLevels.size());
         j.kv("downstream", downLevels.size());
         j.kv("impact", downLevels.size() + upLevels.size());
-        j.kv("focusEdges", countFocusEdges(ds, focus.key));
+        j.kv("focusEdges", index(ds).focusEdges.getOrDefault(focus.key, 0));
         j.endObj();
 
         // 表级图
@@ -211,6 +269,8 @@ public final class LineageService {
         j.key("tableGraph").startObj();
         j.kv("focus", focus.key);
         j.kv("truncated", nodeKeys.size() > shown.size());
+        j.kv("totalNodes", nodeKeys.size());
+        j.kv("shownNodes", shown.size());
         j.kv("totalUpstream", upLevels.size());
         j.kv("totalDownstream", downLevels.size());
         j.key("nodes").startArr();
@@ -229,10 +289,10 @@ public final class LineageService {
         }
         j.endArr();
         j.key("edges").startArr();
-        for (Model.Relation r : ds.relations) {
+        for (Model.Relation r : relsFromKeys(ds, shown)) {
             String fk = Sql.normalizeKey(r.from);
             String tk = Sql.normalizeKey(r.to);
-            if (!shown.contains(fk) || !shown.contains(tk)) continue;
+            if (!shown.contains(tk)) continue;
             j.startObj();
             j.kv("from", fk);
             j.kv("to", tk);
@@ -255,16 +315,8 @@ public final class LineageService {
         }
         j.key("focusField").value(focusNode);
 
-        Map<String, Model.ColumnRelation> crIndex = new HashMap<>();
-        Map<String, List<Model.ColumnRelation>> outMap = new HashMap<>();
-        Map<String, List<Model.ColumnRelation>> inMap = new HashMap<>();
-        for (Model.ColumnRelation cr : ds.columnRelations) {
-            String f = cr.fromTable.toUpperCase() + "#" + cr.fromColumn.toUpperCase();
-            String t = cr.toTable.toUpperCase() + "#" + cr.toColumn.toUpperCase();
-            crIndex.put(f + ">" + t + "|" + cr.type, cr);
-            outMap.computeIfAbsent(f, k -> new ArrayList<>()).add(cr);
-            inMap.computeIfAbsent(t, k -> new ArrayList<>()).add(cr);
-        }
+        Map<String, List<Model.ColumnRelation>> outMap = index(ds).colOut;
+        Map<String, List<Model.ColumnRelation>> inMap = index(ds).colIn;
         Set<String> fieldStart = new LinkedHashSet<>();
         if (focusNode != null) {
             fieldStart.add(focusNode);
@@ -290,6 +342,8 @@ public final class LineageService {
         j.key("fieldGraph").startObj();
         j.kv("focus", focusNode == null ? "" : focusNode);
         j.kv("truncated", fieldNodes.size() > 110);
+        j.kv("totalNodes", fieldNodes.size());
+        j.kv("shownNodes", Math.min(fieldNodes.size(), 110));
         j.key("nodes").startArr();
         int fn = 0;
         Set<String> shownFields = new HashSet<>();
@@ -314,10 +368,10 @@ public final class LineageService {
         }
         j.endArr();
         j.key("edges").startArr();
-        for (Model.ColumnRelation cr : ds.columnRelations) {
+        for (Model.ColumnRelation cr : colRelsFromKeys(ds, shownFields)) {
             String f = cr.fromTable.toUpperCase() + "#" + cr.fromColumn.toUpperCase();
             String t = cr.toTable.toUpperCase() + "#" + cr.toColumn.toUpperCase();
-            if (!shownFields.contains(f) || !shownFields.contains(t)) continue;
+            if (!shownFields.contains(t)) continue;
             j.startObj();
             j.kv("from", f);
             j.kv("to", t);
@@ -384,24 +438,33 @@ public final class LineageService {
             j.endArr();
             j.kv("upCount", inMap.getOrDefault(node, Collections.emptyList()).size());
             j.kv("downCount", outMap.getOrDefault(node, Collections.emptyList()).size());
+            j.kv("upShown", un);
+            j.kv("downShown", dn);
+            j.kv("upTruncated", nonJoinCount(inMap.getOrDefault(node, Collections.emptyList())) > un);
+            j.kv("downTruncated", nonJoinCount(outMap.getOrDefault(node, Collections.emptyList())) > dn);
             j.endObj();
             if (++cn >= 400) break;
         }
         j.endArr();
+        j.kv("columnsTotal", focus.columns.size());
+        j.kv("columnsShown", cn);
+        j.kv("columnsTruncated", focus.columns.size() > cn);
 
         // 全部使用位置
         j.key("usage").startArr();
         Map<String, List<Model.Relation>> usageGroups = new LinkedHashMap<>();
-        for (Model.Relation r : ds.relations) {
+        for (Model.Relation r : relsTouching(ds, focus.key)) {
             String fk = Sql.normalizeKey(r.from);
             String tk = Sql.normalizeKey(r.to);
-            if (!fk.equals(focus.key) && !tk.equals(focus.key)) continue;
             String other = fk.equals(focus.key) ? tk : fk;
             String udir = fk.equals(focus.key) ? "down" : "up";
             usageGroups.computeIfAbsent(other + "|" + udir, k -> new ArrayList<>()).add(r);
-            if (usageGroups.size() >= 60) break;
         }
+        int usageTotal = usageGroups.size();
+        int usageShown = 0;
         for (Map.Entry<String, List<Model.Relation>> en : usageGroups.entrySet()) {
+            if (usageShown >= 60) break;
+            usageShown++;
             List<Model.Relation> rs = en.getValue();
             Model.Relation first = rs.get(0);
             String other = en.getKey().substring(0, en.getKey().lastIndexOf('|'));
@@ -415,13 +478,16 @@ public final class LineageService {
             j.startObj();
             j.kv("name", ot == null ? other : ot.display);
             j.kv("type", ot == null ? "EXTERNAL" : ot.type);
-            j.kv("direction", first.from.equals(focus.display) ? "down" : "up");
+            j.kv("direction", Sql.normalizeKey(first.from).equals(focus.key) ? "down" : "up");
             j.kv("edgeType", String.join(" / ", types));
             j.kv("label", String.join(" / ", labels));
             j.kv("statement", snippet(first.statement, 260));
             j.endObj();
         }
         j.endArr();
+        j.kv("usageTotal", usageTotal);
+        j.kv("usageShown", usageShown);
+        j.kv("usageTruncated", usageTotal > usageShown);
 
         // SQL 证据
         j.key("sql").startArr();
@@ -434,23 +500,28 @@ public final class LineageService {
         j.endObj();
         seen.add(focus.display.toUpperCase());
         int qn = 1;
-        for (Model.Relation r : ds.relations) {
+        int sqlTotal = 1;
+        for (Model.Relation r : relsTouching(ds, focus.key)) {
             String fk = Sql.normalizeKey(r.from);
             String tk = Sql.normalizeKey(r.to);
-            if (!fk.equals(focus.key) && !tk.equals(focus.key)) continue;
             String other = fk.equals(focus.key) ? tk : fk;
             if (!seen.add(other)) continue;
             Model.Table ot = ds.objects.get(other);
             if (ot == null || ot.sql == null || ot.sql.isEmpty()) continue;
+            sqlTotal++;
+            if (qn >= 16) continue;
             j.startObj();
             j.kv("name", ot.display);
             j.kv("type", ot.type);
             j.kv("role", "related");
             j.kv("statement", ot.sql);
             j.endObj();
-            if (++qn >= 16) break;
+            qn++;
         }
         j.endArr();
+        j.kv("sqlTotal", sqlTotal);
+        j.kv("sqlShown", qn);
+        j.kv("sqlTruncated", sqlTotal > qn);
 
         // 影响范围
         j.key("impact").startObj();
@@ -486,6 +557,10 @@ public final class LineageService {
         j.endArr();
         j.kv("downstreamTotal", downLevels.size());
         j.kv("upstreamTotal", upLevels.size());
+        j.kv("downstreamShown", di);
+        j.kv("upstreamShown", ui);
+        j.kv("downstreamTruncated", downLevels.size() > di);
+        j.kv("upstreamTruncated", upLevels.size() > ui);
         j.endObj();
 
         j.endObj();
@@ -496,23 +571,43 @@ public final class LineageService {
         for (String k : levels.keySet()) if (!into.containsKey(k)) into.put(k, 0);
     }
 
-    private static int countFocusEdges(Model.Dataset ds, String key) {
+    private static int nonJoinCount(List<Model.ColumnRelation> list) {
         int n = 0;
-        for (Model.Relation r : ds.relations) {
-            if (Sql.normalizeKey(r.from).equals(key) || Sql.normalizeKey(r.to).equals(key)) n++;
-        }
+        for (Model.ColumnRelation cr : list) if (!"JOIN".equals(cr.type)) n++;
         return n;
     }
 
-    /** 表级 BFS；down=true 沿 from->to 走。 */
+    /** 从给定节点集合出发的表级边（按原始顺序）。 */
+    private static List<Model.Relation> relsFromKeys(Model.Dataset ds, Set<String> keys) {
+        Index idx = index(ds);
+        List<Model.Relation> out = new ArrayList<>();
+        for (String k : keys) out.addAll(idx.relFrom.getOrDefault(k, Collections.emptyList()));
+        Collections.sort(out, (a, b) -> Integer.compare(idx.relOrder.getOrDefault(a, 0), idx.relOrder.getOrDefault(b, 0)));
+        return out;
+    }
+
+    /** 与焦点相连的全部表级边（入+出，去重，按原始顺序）。 */
+    private static List<Model.Relation> relsTouching(Model.Dataset ds, String key) {
+        Index idx = index(ds);
+        Set<Model.Relation> set = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        List<Model.Relation> out = new ArrayList<>();
+        for (Model.Relation r : idx.relFrom.getOrDefault(key, Collections.emptyList())) if (set.add(r)) out.add(r);
+        for (Model.Relation r : idx.relTo.getOrDefault(key, Collections.emptyList())) if (set.add(r)) out.add(r);
+        Collections.sort(out, (a, b) -> Integer.compare(idx.relOrder.getOrDefault(a, 0), idx.relOrder.getOrDefault(b, 0)));
+        return out;
+    }
+
+    private static List<Model.ColumnRelation> colRelsFromKeys(Model.Dataset ds, Set<String> keys) {
+        Index idx = index(ds);
+        List<Model.ColumnRelation> out = new ArrayList<>();
+        for (String k : keys) out.addAll(idx.colOut.getOrDefault(k, Collections.emptyList()));
+        Collections.sort(out, (a, b) -> Integer.compare(idx.crOrder.getOrDefault(a, 0), idx.crOrder.getOrDefault(b, 0)));
+        return out;
+    }
+
+    /** 表级 BFS；down=true 沿 from->to 走。邻接来自查询索引。 */
     private static void walk(Model.Dataset ds, String focusKey, int depth, boolean down, Map<String, Integer> levels) {
-        Map<String, List<String>> adj = new HashMap<>();
-        for (Model.Relation r : ds.relations) {
-            String f = Sql.normalizeKey(r.from);
-            String t = Sql.normalizeKey(r.to);
-            if (down) adj.computeIfAbsent(f, k -> new ArrayList<>()).add(t);
-            else adj.computeIfAbsent(t, k -> new ArrayList<>()).add(f);
-        }
+        Map<String, List<String>> adj = down ? index(ds).adjDown : index(ds).adjUp;
         Map<String, Integer> dist = new HashMap<>();
         dist.put(focusKey, 0);
         List<String> frontier = new ArrayList<>();
@@ -578,7 +673,7 @@ public final class LineageService {
         // 对象
         if (!"field".equals(tp)) {
             List<Model.Table> candidates = new ArrayList<>();
-            for (Model.Table t : ds.objects.values()) {
+            for (Model.Table t : index(ds).tables) {
                 if ("table".equals(tp) && !(t.type.equals("TABLE") || t.type.equals("MQT"))) continue;
                 if ("view".equals(tp) && !t.type.equals("VIEW")) continue;
                 if ("procedure".equals(tp) && !t.type.equals("PROCEDURE")) continue;
@@ -601,7 +696,7 @@ public final class LineageService {
         // 字段
         if (("field".equals(tp) || "all".equals(tp)) && n < limit) {
             List<Object[]> hits = new ArrayList<>();
-            for (Model.Table t : ds.objects.values()) {
+            for (Model.Table t : index(ds).tables) {
                 if ("PROCEDURE".equals(t.type)) continue;
                 for (Model.Column c : t.columns.values()) {
                     String up = c.name.toUpperCase();
@@ -645,27 +740,23 @@ public final class LineageService {
     public static String exportTable(Model.Dataset ds, String name, int depth, String dir, String format) {
         Model.Table focus = ds.table(name);
         if (focus == null) return "";
-        Map<String, Integer> levels = new HashMap<>();
-        levels.put(focus.key, 0);
-        Map<String, List<Model.Relation>> adj = new HashMap<>();
-        for (Model.Relation r : ds.relations) {
-            adj.computeIfAbsent(Sql.normalizeKey(r.from), k -> new ArrayList<>()).add(r);
-        }
         Map<String, Integer> down = new HashMap<>();
         walk(ds, focus.key, Math.max(1, Math.min(20, depth)), true, down);
         Map<String, Integer> up = new HashMap<>();
         walk(ds, focus.key, Math.max(1, Math.min(20, depth)), false, up);
 
+        Set<String> scope = new HashSet<>();
+        scope.add(focus.key);
+        if (!dir.equals("up")) scope.addAll(down.keySet());
+        if (!dir.equals("down")) scope.addAll(up.keySet());
+        Index idx = index(ds);
+        Set<Model.Relation> seenRows = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         List<Model.Relation> rows = new ArrayList<>();
-        for (Model.Relation r : ds.relations) {
-            String f = Sql.normalizeKey(r.from);
-            String t = Sql.normalizeKey(r.to);
-            boolean ok = false;
-            if (!dir.equals("up") && (down.containsKey(f) || down.containsKey(t) || f.equals(focus.key) || t.equals(focus.key))) ok = true;
-            if (!dir.equals("down") && (up.containsKey(f) || up.containsKey(t))) ok = true;
-            if (f.equals(focus.key) || t.equals(focus.key)) ok = true;
-            if (ok) rows.add(r);
+        for (String k : scope) {
+            for (Model.Relation r : idx.relFrom.getOrDefault(k, Collections.emptyList())) if (seenRows.add(r)) rows.add(r);
+            for (Model.Relation r : idx.relTo.getOrDefault(k, Collections.emptyList())) if (seenRows.add(r)) rows.add(r);
         }
+        Collections.sort(rows, (a, b) -> Integer.compare(idx.relOrder.getOrDefault(a, 0), idx.relOrder.getOrDefault(b, 0)));
         if ("csv".equals(format)) {
             StringBuilder sb = new StringBuilder("\uFEFF层级,上游对象,下游对象,关系类型,来源,证据\n");
             for (Model.Relation r : rows) {
@@ -713,12 +804,14 @@ public final class LineageService {
         if (focus == null) return "";
         Set<String> keys = new HashSet<>();
         for (Model.Column c : focus.columns.values()) keys.add(focus.key + "#" + c.key);
+        Index idx = index(ds);
+        Set<Model.ColumnRelation> seenRows = Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         List<Model.ColumnRelation> rows = new ArrayList<>();
-        for (Model.ColumnRelation cr : ds.columnRelations) {
-            String f = cr.fromTable.toUpperCase() + "#" + cr.fromColumn.toUpperCase();
-            String t = cr.toTable.toUpperCase() + "#" + cr.toColumn.toUpperCase();
-            if (keys.contains(f) || keys.contains(t)) rows.add(cr);
+        for (String k : keys) {
+            for (Model.ColumnRelation cr : idx.colOut.getOrDefault(k, Collections.emptyList())) if (seenRows.add(cr)) rows.add(cr);
+            for (Model.ColumnRelation cr : idx.colIn.getOrDefault(k, Collections.emptyList())) if (seenRows.add(cr)) rows.add(cr);
         }
+        Collections.sort(rows, (a, b) -> Integer.compare(idx.crOrder.getOrDefault(a, 0), idx.crOrder.getOrDefault(b, 0)));
         if ("csv".equals(format)) {
             StringBuilder sb = new StringBuilder("\uFEFF上游表,上游字段,下游表,下游字段,关系,表达式\n");
             for (Model.ColumnRelation cr : rows) {

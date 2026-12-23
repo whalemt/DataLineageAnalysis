@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 set -e
 cd "$(dirname "$0")"
+# 版本号单一来源：改版只改这里，构建时注入 index.html 的版本 chip 与 ?v= 参数
+VERSION="v2026-12-23b · 第三批解析"
+VERSION_PARAM="20261223b"
+inject_version() {
+  sed -i "s#<div class=\"version-chip\" title=\"当前构建版本\">[^<]*</div>#<div class=\"version-chip\" title=\"当前构建版本\">${VERSION}</div>#; s#?v=[0-9a-zA-Z]*#?v=${VERSION_PARAM}#g" "$1/index.html"
+}
 mkdir -p out/classes out/jakarta dist
 echo "[1/4] 编译 javax (Tomcat 8.5/9)"
 javac --release 8 -encoding UTF-8 -cp lib/javax.servlet-api-3.1.0.jar \
   -d out/classes $(find src/main/java -name '*.java')
 rm -rf build/webapp && mkdir -p build/webapp/WEB-INF/classes
 cp -r src/main/webapp/* build/webapp/
+inject_version build/webapp
 cp -r out/classes/* build/webapp/WEB-INF/classes/
 (cd build/webapp && jar cf ../../dist/db2look-lineage.war .)
 
@@ -23,6 +30,7 @@ fi
 javac --release 11 -encoding UTF-8 -cp lib/jakarta.servlet-api-6.0.0.jar \
   -d out/jakarta $(find build/jakarta-src -name '*.java')
 cp -r src/main/webapp/* build/jakarta-webapp/
+inject_version build/jakarta-webapp
 cp -r out/jakarta/* build/jakarta-webapp/WEB-INF/classes/
 sed 's#http://xmlns.jcp.org/xml/ns/javaee http://xmlns.jcp.org/xml/ns/javaee/web-app_3_1.xsd#https://jakarta.ee/xml/ns/jakartaee https://jakarta.ee/xml/ns/jakartaee/web-app_5_0.xsd#; s#xmlns="http://xmlns.jcp.org/xml/ns/javaee"#xmlns="https://jakarta.ee/xml/ns/jakartaee"#; s#version="3.1"#version="5.0"#' \
   src/main/webapp/WEB-INF/web.xml > build/jakarta-webapp/WEB-INF/web.xml

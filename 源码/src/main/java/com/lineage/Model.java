@@ -1,9 +1,11 @@
 package com.lineage;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /** 解析结果模型。 */
 public final class Model {
@@ -131,6 +133,29 @@ public final class Model {
         public int unresolvedRefs;
         public List<Predicate> predicates = new ArrayList<>();
         public Map<String, List<Predicate>> predicateIndex = new LinkedHashMap<>();
+        /** 谓词去重键集合，避免 addPredicate 线性扫描全部谓词。 */
+        public Set<String> predicateKeys = new HashSet<>();
+        /** 别名映射：别名规范键 -> 基表 display（CREATE ALIAS / SYNONYM），引用解析时先过映射。 */
+        public Map<String, String> aliases = new LinkedHashMap<>();
+        /** 已知序列规范键（CREATE SEQUENCE），NEXT VALUE FOR 不建血缘边。 */
+        public Set<String> sequences = new HashSet<>();
+        /** 查询索引缓存（LineageService 构建），数据变更时置 dirty 重建。 */
+        public Object queryIndex;
+        public boolean queryIndexDirty = true;
+
+        public void markIndexDirty() { queryIndexDirty = true; }
+
+        /** 别名链式解析到真实对象 display；无别名时原样返回，防环。 */
+        public String canonical(String name) {
+            if (name == null) return null;
+            String cur = name;
+            Set<String> seen = new HashSet<>();
+            while (true) {
+                String target = aliases.get(Sql.normalizeKey(cur));
+                if (target == null || !seen.add(Sql.normalizeKey(cur))) return cur;
+                cur = target;
+            }
+        }
 
         public void addSkipped(String type) {
             skippedStatements++;
@@ -139,22 +164,30 @@ public final class Model {
         }
 
         public void addPredicate(Predicate p) {
-            for (Predicate e : predicates) {
-                if (eq(e.table, p.table) && eq(e.column, p.column) && eq(e.role, p.role)
-                        && eq(e.target, p.target) && eq(e.expr, p.expr)) return;
-            }
+            String k = p.table + "|" + p.column + "|" + p.role + "|" + p.target + "|" + p.expr;
+            if (!predicateKeys.add(k)) return;
             predicates.add(p);
+            markIndexDirty();
             List<Predicate> list = predicateIndex.computeIfAbsent(
-                    (p.table == null ? "" : p.table.toUpperCase()), k -> new ArrayList<>());
+                    (p.table == null ? "" : p.table.toUpperCase()), kk -> new ArrayList<>());
             list.add(p);
         }
 
-        private static boolean eq(String a, String b) {
-            return a == null ? b == null : a.equals(b);
+        /** 谓词被批量移除（OR REPLACE / DROP COLUMN）后重建去重键与索引。 */
+        public void rebuildPredicateIndex() {
+            predicateKeys.clear();
+            predicateIndex.clear();
+            for (Predicate p : predicates) {
+                predicateKeys.add(p.table + "|" + p.column + "|" + p.role + "|" + p.target + "|" + p.expr);
+                predicateIndex.computeIfAbsent(
+                        (p.table == null ? "" : p.table.toUpperCase()), k -> new ArrayList<>()).add(p);
+            }
+            markIndexDirty();
         }
 
         public Table table(String name) {
             if (name == null) return null;
+            name = canonical(name);
             Table t = objects.get(Sql.normalizeKey(name));
             if (t != null) return t;
             List<Table> cands = byShortName.get(Sql.shortName(name).toUpperCase());
@@ -163,6 +196,7 @@ public final class Model {
         }
 
         public void register(Table t) {
+            markIndexDirty();
             Table old = objects.get(t.key);
             if (old != null) {
                 // 合并：保留已有列与注释
@@ -187,6 +221,7 @@ public final class Model {
             }
             relationIndex.put(k, r);
             relations.add(r);
+            markIndexDirty();
         }
 
         public void addColumnRelation(ColumnRelation r) {
@@ -199,6 +234,7 @@ public final class Model {
             }
             columnRelationIndex.put(k, r);
             columnRelations.add(r);
+            markIndexDirty();
         }
     }
 }

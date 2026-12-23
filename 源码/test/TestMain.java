@@ -34,6 +34,7 @@ public class TestMain {
         testDynamicSql();
         testDmlAndCte();
         testBatch2();
+        testBatch3();
         testExportEscaping();
         testEncodingDetect();
         testDatasetStoreLru();
@@ -66,7 +67,7 @@ public class TestMain {
                 Math.abs(s.coverage - 52.29) < 0.01);
     }
 
-    /** 仍不支持的语句（索引/别名/授权）必须计入跳过统计；MERGE/UPDATE/DELETE/触发器已解析血缘。 */
+    /** 仍不支持的语句（索引/授权）必须计入跳过统计；别名已映射，MERGE/UPDATE/DELETE/触发器已解析血缘。 */
     private static void testSkippedStatements() {
         String sql =
                 "CREATE TABLE S.A (ID INTEGER, AMT DECIMAL(10,2));\n"
@@ -84,16 +85,16 @@ public class TestMain {
         Model.Dataset ds = new Model.Dataset();
         ds.id = "skipped";
         new Db2LookParser(sql, ds).parse();
-        checkEq("skipped total", 3, ds.skippedStatements);
+        checkEq("skipped total", 2, ds.skippedStatements);
         checkEq("skipped CREATE INDEX", 1, count(ds, "CREATE INDEX"));
-        checkEq("skipped CREATE ALIAS", 1, count(ds, "CREATE ALIAS"));
+        checkEq("alias not skipped", 0, count(ds, "CREATE ALIAS"));
         checkEq("skipped GRANT", 1, count(ds, "GRANT"));
         check("merge lineage parsed", hasRel(ds, "S.A", "S.B", "MERGE"));
         check("update scalar subquery lineage", hasCol(ds, "S.A", "AMT", "S.B", "AMT"));
         check("trigger lineage parsed", hasRel(ds, "S.A", "S.TRG", "TRIGGER")
                 && hasCol(ds, "S.A", "ID", "S.B", "ID"));
         String json = LineageService.datasetJson(ds, false);
-        check("datasetJson exposes skipped", json.contains("\"skippedStatements\":3")
+        check("datasetJson exposes skipped", json.contains("\"skippedStatements\":2")
                 && json.contains("\"GRANT\":1"));
     }
 
@@ -203,6 +204,133 @@ public class TestMain {
         Model.Table orphan = ds2.table("TGT.ORPHAN");
         check("like unresolved source placeholder", orphan != null && orphan.columns.isEmpty()
                 && hasRel(ds2, "NOPE.MISSING", "TGT.ORPHAN", "LIKE") && ds2.unresolvedRefs >= 1);
+    }
+
+
+    /** 第三批：两遍回填、递归 CTE、别名/序列、ALTER DROP/RENAME、INSERT 无 INTO、OR REPLACE、截断显式化。 */
+    private static void testBatch3() {
+        // 1. 两遍回填：星号视图/普通视图/前向 FK/LIKE 源表都在基表定义之前
+        String fwd =
+                "CREATE VIEW S.V_STAR AS SELECT * FROM S.LATE;\n"
+                + "CREATE VIEW S.V_FWD AS SELECT ID, NAME FROM S.LATE;\n"
+                + "CREATE TABLE S.CHILD (ID INTEGER, LATE_ID INTEGER, "
+                + "CONSTRAINT FK1 FOREIGN KEY (LATE_ID) REFERENCES S.LATE (ID));\n"
+                + "CREATE TABLE S.LIKE_LATE LIKE S.LATE;\n"
+                + "CREATE TABLE S.LATE (ID INTEGER, NAME VARCHAR(50));\n";
+        Model.Dataset ds = new Model.Dataset();
+        ds.id = "batch3-fwd";
+        new Db2LookParser(fwd, ds).parse();
+        Model.Table vStar = ds.table("S.V_STAR");
+        checkEq("fwd star view columns", 2, vStar == null ? -1 : vStar.columns.size());
+        check("fwd star field edges", hasCol(ds, "S.LATE", "ID", "S.V_STAR", "ID")
+                && hasCol(ds, "S.LATE", "NAME", "S.V_STAR", "NAME"));
+        check("fwd view field edges", hasCol(ds, "S.LATE", "ID", "S.V_FWD", "ID")
+                && hasCol(ds, "S.LATE", "NAME", "S.V_FWD", "NAME"));
+        check("fwd fk edge", hasRel(ds, "S.LATE", "S.CHILD", "FK")
+                && hasCol(ds, "S.LATE", "ID", "S.CHILD", "LATE_ID"));
+        Model.Table likeLate = ds.table("S.LIKE_LATE");
+        checkEq("fwd like columns", 2, likeLate == null ? -1 : likeLate.columns.size());
+        check("fwd like edges", hasRel(ds, "S.LATE", "S.LIKE_LATE", "LIKE")
+                && hasCol(ds, "S.LATE", "NAME", "S.LIKE_LATE", "NAME"));
+        checkEq("fwd unresolved zero", 0, ds.unresolvedRefs);
+
+        // 2. 递归 CTE：锚点登记后解析递归分支，自引用不产生假边
+        String rec =
+                "CREATE TABLE SRC.EMP (ID INTEGER, NAME VARCHAR(50), MGR_ID INTEGER);\n"
+                + "CREATE VIEW TGT.V_ORG AS WITH RECURSIVE ORG (ID, NAME, LVL) AS "
+                + "(SELECT ID, NAME, 1 FROM SRC.EMP WHERE MGR_ID IS NULL "
+                + "UNION ALL SELECT E.ID, E.NAME, O.LVL + 1 FROM SRC.EMP E JOIN ORG O ON E.MGR_ID = O.ID) "
+                + "SELECT ID, NAME, LVL FROM ORG;\n";
+        Model.Dataset ds2 = new Model.Dataset();
+        ds2.id = "batch3-rec";
+        new Db2LookParser(rec, ds2).parse();
+        Model.Table vOrg = ds2.table("TGT.V_ORG");
+        checkEq("recursive cte columns", 3, vOrg == null ? -1 : vOrg.columns.size());
+        check("recursive cte id/name edges", hasCol(ds2, "SRC.EMP", "ID", "TGT.V_ORG", "ID")
+                && hasCol(ds2, "SRC.EMP", "NAME", "TGT.V_ORG", "NAME"));
+        check("recursive cte table edge", hasRel(ds2, "SRC.EMP", "TGT.V_ORG", null));
+        boolean selfEdge = false;
+        for (Model.Relation r : ds2.relations) if (r.from.equalsIgnoreCase("ORG")) selfEdge = true;
+        for (Model.ColumnRelation cr : ds2.columnRelations) if (cr.fromTable.equalsIgnoreCase("ORG")) selfEdge = true;
+        check("recursive cte no self edge", !selfEdge);
+
+        // 3. 别名映射（链式 + 前向定义）与序列假边
+        String alias =
+                "CREATE TABLE S.A (ID INTEGER, AMT DECIMAL(10,2));\n"
+                + "CREATE ALIAS S.A_ALIAS FOR S.A;\n"
+                + "CREATE VIEW S.V_AL AS SELECT ID, AMT FROM S.A_ALIAS;\n"
+                + "CREATE VIEW S.V_AL2 AS SELECT ID FROM S.A_ALIAS2;\n"
+                + "CREATE ALIAS S.A_ALIAS2 FOR S.A_ALIAS;\n"
+                + "CREATE SEQUENCE S.SEQ1;\n"
+                + "CREATE TABLE S.B (ID INTEGER, AMT DECIMAL(10,2));\n"
+                + "INSERT INTO S.B SELECT NEXT VALUE FOR S.SEQ1, AMT FROM S.A;\n";
+        Model.Dataset ds3 = new Model.Dataset();
+        ds3.id = "batch3-alias";
+        new Db2LookParser(alias, ds3).parse();
+        check("alias resolves to base", hasCol(ds3, "S.A", "ID", "S.V_AL", "ID")
+                && hasCol(ds3, "S.A", "AMT", "S.V_AL", "AMT"));
+        check("alias chain forward resolves", hasCol(ds3, "S.A", "ID", "S.V_AL2", "ID"));
+        boolean aliasNode = false;
+        for (Model.Relation r : ds3.relations) {
+            if (r.from.toUpperCase().contains("ALIAS") || r.from.equalsIgnoreCase("S.SEQ1")
+                    || r.from.equalsIgnoreCase("S")) aliasNode = true;
+        }
+        for (Model.ColumnRelation cr : ds3.columnRelations) {
+            if (cr.fromTable.toUpperCase().contains("ALIAS") || cr.fromColumn.equalsIgnoreCase("SEQ1")) aliasNode = true;
+        }
+        check("no alias/sequence false node", !aliasNode);
+        check("sequence insert real edge kept", hasCol(ds3, "S.A", "AMT", "S.B", "AMT"));
+        checkEq("alias/sequence not skipped", 0, ds3.skippedStatements);
+
+        // 4. ALTER DROP/RENAME、INSERT 省略 INTO、OR REPLACE 清理旧列
+        String misc =
+                "CREATE TABLE S.T (ID INTEGER, OLD_COL VARCHAR(10), EXTRA INTEGER);\n"
+                + "ALTER TABLE S.T RENAME COLUMN OLD_COL TO NEW_COL;\n"
+                + "ALTER TABLE S.T DROP COLUMN EXTRA;\n"
+                + "CREATE VIEW S.V_T AS SELECT ID, NEW_COL FROM S.T;\n"
+                + "CREATE TABLE S.DST (ID INTEGER, NEW_COL VARCHAR(10));\n"
+                + "INSERT S.DST SELECT ID, NEW_COL FROM S.T;\n"
+                + "CREATE VIEW S.V_R AS SELECT ID, NEW_COL FROM S.T;\n"
+                + "CREATE OR REPLACE VIEW S.V_R AS SELECT ID FROM S.T;\n";
+        Model.Dataset ds4 = new Model.Dataset();
+        ds4.id = "batch3-misc";
+        new Db2LookParser(misc, ds4).parse();
+        Model.Table t = ds4.table("S.T");
+        check("alter rename/drop columns", t != null && t.col("NEW_COL") != null
+                && t.col("OLD_COL") == null && t.col("EXTRA") == null && t.columns.size() == 2);
+        check("view sees renamed column", hasCol(ds4, "S.T", "NEW_COL", "S.V_T", "NEW_COL"));
+        check("insert without into", hasCol(ds4, "S.T", "ID", "S.DST", "ID")
+                && hasCol(ds4, "S.T", "NEW_COL", "S.DST", "NEW_COL"));
+        Model.Table vR = ds4.table("S.V_R");
+        check("or replace clears old columns", vR != null && vR.columns.size() == 1
+                && vR.col("NEW_COL") == null);
+        check("or replace clears old edges", !hasCol(ds4, "S.T", "NEW_COL", "S.V_R", "NEW_COL")
+                && hasCol(ds4, "S.T", "ID", "S.V_R", "ID"));
+
+        // 5. 截断显式化：对象列表 5000、字段明细 400、影响列表 300
+        Model.Dataset big = new Model.Dataset();
+        big.id = "batch3-big";
+        Model.Table focus = new Model.Table("S.FOCUS");
+        for (int i = 0; i < 450; i++) focus.addCol("C" + i);
+        big.register(focus);
+        for (int i = 0; i < 6000; i++) {
+            Model.Table o = new Model.Table("S.O" + i);
+            o.addCol("ID");
+            big.register(o);
+        }
+        for (int i = 0; i < 350; i++) {
+            Model.Relation r = new Model.Relation();
+            r.from = "S.FOCUS"; r.to = "S.O" + i; r.type = "DATA"; r.sourceKind = "VIEW";
+            big.addRelation(r);
+        }
+        String dj = LineageService.datasetJson(big, true);
+        check("objects truncation explicit", dj.contains("\"objectsTruncated\":true")
+                && dj.contains("\"objectsTotal\":6001") && dj.contains("\"objectsShown\":5000"));
+        String oj = LineageService.objectJson(big, "S.FOCUS", 3, "both", null);
+        check("columns truncation explicit", oj.contains("\"columnsTruncated\":true")
+                && oj.contains("\"columnsTotal\":450") && oj.contains("\"columnsShown\":400"));
+        check("impact truncation explicit", oj.contains("\"downstreamTruncated\":true")
+                && oj.contains("\"downstreamTotal\":350"));
     }
 
     private static int count(Model.Dataset ds, String type) {
