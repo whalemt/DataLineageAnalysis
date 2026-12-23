@@ -132,26 +132,51 @@ public final class Db2LookParser {
         for (int i = next; i < t.size(); i++) {
             Sql.Token tk = t.get(i);
             if (tk.isPunct("(")) { open = i; break; }
-            if (tk.isWord("AS") || tk.isWord("LIKE")) break;
+            if (tk.isWord("LIKE")) {
+                // CREATE TABLE T LIKE S [INCLUDING ...]
+                parseLike(tab, t, i, text);
+                return;
+            }
+            if (tk.isWord("AS")) break;
         }
         if (open >= 0) {
             int close = Sql.findMatch(t, open);
-            boolean isCtas = false;
+            int asIdx = -1;
             for (int i = close + 1; i < t.size(); i++) {
-                if (t.get(i).isWord("AS")) { isCtas = true; break; }
+                if (t.get(i).isWord("AS")) { asIdx = i; break; }
             }
-            if (!isCtas) {
+            if (asIdx < 0) {
                 parseColumnDefs(tab, t, open + 1, close);
                 return;
             }
-            // CTAS / MQT：括号里是查询
+            // 括号里是查询：CREATE TABLE T AS (SELECT ...) 写在表名后括号内
             int selIdx = -1;
-            for (int i = open + 1; i < close; i++) if (t.get(i).isWord("SELECT")) { selIdx = i; break; }
+            for (int i = open + 1; i < close; i++) {
+                if (t.get(i).isWord("SELECT") || t.get(i).isWord("WITH")) { selIdx = i; break; }
+            }
             if (selIdx >= 0) {
                 Sel sel = parseSelect(t, selIdx, close);
-                if (!materialized && tab.type.equals("TABLE")) tab.type = "MQT".equals(tab.type) ? tab.type : "TABLE";
                 if (containsRefresh(t, close + 1, t.size())) tab.type = "MQT";
                 applySelect(tab, sel, text, "MQT");
+                return;
+            }
+            // 显式列名 CTAS：CREATE TABLE T (A, B) AS (SELECT ...) / AS SELECT ...
+            // 第一个括号是列名清单，用它给 SELECT 输出项改名（同 CTE 列清单做法）
+            List<String> explicitCols = readParenNames(t, open);
+            int qIdx = -1;
+            int qEnd = t.size();
+            for (int i = asIdx + 1; i < t.size(); i++) {
+                if (t.get(i).isPunct("(")) {
+                    qIdx = i + 1;
+                    qEnd = Sql.findMatch(t, i);
+                    break;
+                }
+                if (t.get(i).isWord("SELECT") || t.get(i).isWord("WITH")) { qIdx = i; break; }
+            }
+            if (qIdx >= 0 && qIdx < qEnd) {
+                Sel sel = parseSelect(t, qIdx, qEnd);
+                if (containsRefresh(t, close + 1, t.size())) tab.type = "MQT";
+                applySelect(tab, sel, text, "MQT", explicitCols);
             }
             return;
         }
@@ -167,12 +192,50 @@ public final class Db2LookParser {
         }
         if (asIdx >= 0) {
             int selIdx = -1;
-            for (int i = asIdx + 1; i < t.size(); i++) if (t.get(i).isWord("SELECT")) { selIdx = i; break; }
-            if (selIdx >= 0) {
-                Sel sel = parseSelect(t, selIdx, t.size());
+            int selEnd = t.size();
+            for (int i = asIdx + 1; i < t.size(); i++) {
+                if (t.get(i).isPunct("(")) { selIdx = i + 1; selEnd = Sql.findMatch(t, i); break; }
+                if (t.get(i).isWord("SELECT") || t.get(i).isWord("WITH")) { selIdx = i; break; }
+            }
+            if (selIdx >= 0 && selIdx < selEnd) {
+                Sel sel = parseSelect(t, selIdx, selEnd);
                 tab.type = "MQT";
                 applySelect(tab, sel, text, "MQT");
             }
+        }
+    }
+
+    /** CREATE TABLE T LIKE S：复制源表列定义，建 LIKE 表级边 + 逐列边。源表未定义时只登记边并标未解析，不编造列。 */
+    private void parseLike(Model.Table tab, List<Sql.Token> t, int likeIdx, String text) {
+        Object[] srcObj = Sql.readName(t, likeIdx + 1);
+        if (srcObj == null) return;
+        String srcName = (String) srcObj[0];
+        Model.Table src = ds.table(srcName);
+
+        Model.Relation rel = new Model.Relation();
+        rel.from = src == null ? srcName : src.display;
+        rel.to = tab.display;
+        rel.type = "DATA";
+        rel.label = "LIKE";
+        rel.sourceKind = "LIKE";
+        rel.statement = text;
+        if (src == null) {
+            rel.unresolvedFrom = true;
+            ds.unresolvedRefs++;
+        }
+        ds.addRelation(rel);
+        if (src == null) return;
+
+        for (Model.Column sc : src.columns.values()) {
+            Model.Column c = tab.addCol(sc.name);
+            c.type = sc.type;
+            c.nullable = sc.nullable;
+            c.pk = sc.pk;
+            c.comment = sc.comment;
+            c.expr = sc.expr;
+            if (sc.pk && !tab.pk.contains(sc.name)) tab.pk.add(sc.name);
+            addColEdge(src.display, sc.name, tab.display, sc.name, "DATA",
+                    "LIKE " + src.display + "." + sc.name, "LIKE");
         }
     }
 
@@ -346,34 +409,75 @@ public final class Db2LookParser {
             child.type = "TABLE";
         }
         int i = (Integer) nameObj[1];
-        for (; i < t.size(); i++) {
-            if (t.get(i).isWord("CONSTRAINT") || t.get(i).isWord("PRIMARY") || t.get(i).isWord("FOREIGN")) break;
-        }
-        if (i >= t.size()) return;
-        // 跳过约束名
-        if (t.get(i).isWord("CONSTRAINT")) {
-            i++;
-            if (i < t.size() && t.get(i).isIdent()) i++;
-        }
-        if (i < t.size() && t.get(i).isWord("PRIMARY")) {
-            List<String> cols = readParenNames(t, i + 2);
-            for (String c : cols) {
-                if (!child.pk.contains(c)) child.pk.add(c);
-                Model.Column col = child.col(c);
-                if (col != null) col.pk = true;
-            }
-        } else if (i < t.size() && t.get(i).isWord("FOREIGN")) {
-            List<String> childCols = readParenNames(t, i + 2);
-            int refIdx = -1;
-            for (int j = i + 2; j < t.size(); j++) if (t.get(j).isWord("REFERENCES")) { refIdx = j; break; }
-            if (refIdx > 0) {
-                Object[] ref = Sql.readName(t, refIdx + 1);
-                if (ref != null) {
-                    List<String> parentCols = readParenNames(t, (Integer) ref[1]);
-                    addFk(child, childCols, (String) ref[0], parentCols, text);
+        while (i < t.size()) {
+            Sql.Token tk = t.get(i);
+            if (tk.isWord("ADD")) {
+                int j = i + 1;
+                if (j < t.size() && t.get(j).isWord("COLUMN")) j++;
+                if (j < t.size() && t.get(j).isPunct("(")) {
+                    // ADD COLUMN (A INT, B VARCHAR(10)) 多列定义
+                    int close = Sql.findMatch(t, j);
+                    parseColumnDefs(child, t, j + 1, close);
+                    i = close + 1;
+                    continue;
                 }
+                if (j < t.size() && t.get(j).isIdent()
+                        && !t.get(j).isWord("CONSTRAINT") && !t.get(j).isWord("PRIMARY")
+                        && !t.get(j).isWord("FOREIGN") && !t.get(j).isWord("UNIQUE")
+                        && !t.get(j).isWord("CHECK")) {
+                    // ADD [COLUMN] name type ...，子句到顶层逗号或下一个 ADD 为止
+                    int end = clauseEnd(t, j);
+                    parseColumnItem(child, t, j, end);
+                    i = end;
+                    continue;
+                }
+                i = j; // ADD CONSTRAINT / ADD PRIMARY KEY 等交给下面的约束处理
+                continue;
             }
+            if (tk.isWord("CONSTRAINT")) {
+                i++;
+                if (i < t.size() && t.get(i).isIdent()) i++;
+                continue;
+            }
+            if (tk.isWord("PRIMARY")) {
+                List<String> cols = readParenNames(t, i + 2);
+                for (String c : cols) {
+                    if (!child.pk.contains(c)) child.pk.add(c);
+                    Model.Column col = child.col(c);
+                    if (col != null) col.pk = true;
+                }
+                i += 2;
+                continue;
+            }
+            if (tk.isWord("FOREIGN")) {
+                int end = clauseEnd(t, i);
+                List<String> childCols = readParenNames(t, i + 2);
+                int refIdx = -1;
+                for (int j = i + 2; j < end; j++) if (t.get(j).isWord("REFERENCES")) { refIdx = j; break; }
+                if (refIdx > 0) {
+                    Object[] ref = Sql.readName(t, refIdx + 1);
+                    if (ref != null) {
+                        List<String> parentCols = readParenNames(t, (Integer) ref[1]);
+                        addFk(child, childCols, (String) ref[0], parentCols, text);
+                    }
+                }
+                i = end;
+                continue;
+            }
+            i++;
         }
+    }
+
+    /** ALTER 子句范围终点：顶层逗号或下一个顶层 ADD 之前（括号内逗号不算）。 */
+    private int clauseEnd(List<Sql.Token> t, int from) {
+        int depth = 0;
+        for (int i = from; i < t.size(); i++) {
+            Sql.Token tk = t.get(i);
+            if (tk.isPunct("(")) depth++;
+            else if (tk.isPunct(")")) depth--;
+            else if (depth == 0 && i > from && (tk.isPunct(",") || tk.isWord("ADD"))) return i;
+        }
+        return t.size();
     }
 
     // ---------------------------------------------------------------- COMMENT
@@ -1697,8 +1801,16 @@ public final class Db2LookParser {
                 continue;
             }
             if (!tk.isIdent()) continue;
-            if (tk.type == Sql.Type.WORD && Sql.KEYWORDS.contains(tk.up)) continue;
             boolean qualified = i >= 2 && t.get(i - 1).isPunct(".") && t.get(i - 2).isIdent();
+            if (tk.type == Sql.Type.WORD && Sql.KEYWORDS.contains(tk.up) && !qualified) {
+                // NAME / TYPE / DATE 等既是关键字又是常见列名：源表确有此列时按列引用处理
+                boolean knownColumn = false;
+                for (String s : sel.sources) {
+                    Model.Table tab = ds.table(s);
+                    if (tab != null && tab.col(tk.raw) != null) { knownColumn = true; break; }
+                }
+                if (!knownColumn) continue;
+            }
             boolean functionCall = i + 1 < to && t.get(i + 1).isPunct("(") && !qualified;
             if (functionCall) continue;
             // 表别名 / 表名前缀本身不是列引用
@@ -1777,7 +1889,10 @@ public final class Db2LookParser {
     private void applySelect(Model.Table target, Sel sel, String text, String sourceKind, List<String> targetCols) {
         // 目标字段
         if (targetCols != null && !targetCols.isEmpty()) {
-            for (String c : targetCols) if (target.col(c) == null) target.columns.put(c.toUpperCase(), new Model.Column(c));
+            for (int i = 0; i < targetCols.size(); i++) {
+                Model.Column c = target.addCol(targetCols.get(i));
+                if (i < sel.items.size() && c.expr.isEmpty()) c.expr = sel.items.get(i).expr;
+            }
         } else if (target.columns.isEmpty()) {
             for (Item it : sel.items) {
                 if (it.star) continue;

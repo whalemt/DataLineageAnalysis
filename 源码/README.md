@@ -16,7 +16,7 @@
 - **影响分析**：任意对象/字段的 N 层上下游、全部使用位置与原始 SQL 证据。
 - **导出**：表级 CSV / Excel、字段级 Excel、Markdown、Mermaid、PDF（浏览器打印）。
 
-> 界面页头显示当前构建版本 `v2026-12-16a · 动态SQL与DML血缘`。服务端已统一返回 `Cache-Control: no-store`，前端资源带 `?v=` 参数；如果页头没有这个标记，说明打开的仍是旧页面，刷新或新开标签页即可。
+> 界面页头显示当前构建版本 `v2026-12-23a · 第二批解析`。服务端已统一返回 `Cache-Control: no-store`，前端资源带 `?v=` 参数；如果页头没有这个标记，说明打开的仍是旧页面，刷新或新开标签页即可。
 
 ## 交付物
 
@@ -111,10 +111,10 @@ ODS.ODS_LN_LOAN_ACCT
 
 | 类别 | 支持内容 |
 | --- | --- |
-| 表结构 | `CREATE TABLE` 列、类型、NOT NULL、主键、内联/表级外键、`ORGANIZE BY`、分区/表空间后缀 |
+| 表结构 | `CREATE TABLE` 列、类型、NOT NULL、主键、内联/表级外键、`ORGANIZE BY`、分区/表空间后缀；`CREATE TABLE ... LIKE` 复制源表列并生成 LIKE 表级/逐列边；`ALTER TABLE ... ADD COLUMN`（含一条多 ADD）新列入模型 |
 | 约束 | `ALTER TABLE ... ADD CONSTRAINT` 主键/外键、`COMMENT ON TABLE/COLUMN` |
 | 视图 | `CREATE VIEW`（含显式列清单、UNION/UNION ALL 分支、嵌套子查询、JOIN） |
-| MQT / CTAS | `CREATE TABLE ... AS SELECT`、`DATA INITIALLY DEFERRED`、`REFRESH` 后缀 |
+| MQT / CTAS | `CREATE TABLE ... AS SELECT`、显式列名 `CREATE TABLE T (A, B) AS (SELECT ...)`（列清单给输出改名）、`DATA INITIALLY DEFERRED`、`REFRESH` 后缀 |
 | 写入 | `INSERT INTO ... SELECT`、`UPDATE`（含 FROM/标量子查询）、`DELETE`、`MERGE`（含派生表 USING）、存储过程/函数体与触发器体内的静态 DML |
 | 动态 SQL | `EXECUTE IMMEDIATE`、`PREPARE`/`EXECUTE`、动态游标、动态 DDL：字符串字面量/变量跟踪/常量拼接可静态还原并解析内层 SQL（边标记 `DYNAMIC_SQL`）；含变量拼接时从字面量片段部分提取表级边（`DYNAMIC_SQL_PARTIAL`）；无法识别的计入解析报告“未解析动态 SQL”统计。案例见 `sample-dynamic.sql` |
 | 字段映射 | SELECT 列表、别名、表达式、聚合、`CAST`、`CASE`、`COALESCE`、`*` 与 `T.*` 展开 |

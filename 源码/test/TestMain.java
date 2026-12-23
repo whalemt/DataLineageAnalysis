@@ -33,6 +33,7 @@ public class TestMain {
         testSkippedStatements();
         testDynamicSql();
         testDmlAndCte();
+        testBatch2();
         testExportEscaping();
         testEncodingDetect();
         testDatasetStoreLru();
@@ -155,6 +156,53 @@ public class TestMain {
         check("ambiguous column no false edge", !hasCol(ds, "S.A", "AMT", "S.V_AMB", "AMT")
                 && !hasCol(ds, "S.B", "AMT", "S.V_AMB", "AMT"));
         check("scalar subquery real ref", hasCol(ds, "S.B", "AMT", "S.V_SCALAR", "MAX_AMT"));
+    }
+
+    /** 第二批：显式列名 CTAS、CREATE TABLE LIKE、ALTER ADD COLUMN（探针 probe.sql 前五条 + 多 ADD）。 */
+    private static void testBatch2() {
+        String sql =
+                "CREATE TABLE SRC.EMP (ID INTEGER NOT NULL, NAME VARCHAR(50), MGR_ID INTEGER, SAL DECIMAL(10,2));\n"
+                + "CREATE TABLE TGT.EMP_LIKE LIKE SRC.EMP;\n"
+                + "CREATE TABLE TGT.EMP_CTAS (EMP_ID, EMP_NAME) AS (SELECT ID, NAME FROM SRC.EMP) WITH DATA;\n"
+                + "ALTER TABLE SRC.EMP ADD COLUMN EMAIL VARCHAR(100);\n"
+                + "CREATE VIEW TGT.V_EMP AS SELECT ID, EMAIL FROM SRC.EMP;\n"
+                + "ALTER TABLE SRC.EMP ADD COLUMN PHONE VARCHAR(20) NOT NULL, ADD ADDR VARCHAR(200);\n";
+        Model.Dataset ds = new Model.Dataset();
+        ds.id = "batch2";
+        new Db2LookParser(sql, ds).parse();
+
+        Model.Table like = ds.table("TGT.EMP_LIKE");
+        check("like table exists", like != null);
+        checkEq("like copies 4 columns", 4, like == null ? -1 : like.columns.size());
+        check("like column types copied", like != null && like.col("NAME") != null
+                && like.col("NAME").type.contains("VARCHAR"));
+        check("like table edge", hasRel(ds, "SRC.EMP", "TGT.EMP_LIKE", "LIKE"));
+        check("like column edges", hasCol(ds, "SRC.EMP", "ID", "TGT.EMP_LIKE", "ID")
+                && hasCol(ds, "SRC.EMP", "SAL", "TGT.EMP_LIKE", "SAL"));
+
+        Model.Table ctas = ds.table("TGT.EMP_CTAS");
+        checkEq("explicit ctas 2 columns", 2, ctas == null ? -1 : ctas.columns.size());
+        check("explicit ctas renamed columns", ctas != null && ctas.col("EMP_ID") != null
+                && ctas.col("EMP_NAME") != null);
+        check("explicit ctas field edges", hasCol(ds, "SRC.EMP", "ID", "TGT.EMP_CTAS", "EMP_ID")
+                && hasCol(ds, "SRC.EMP", "NAME", "TGT.EMP_CTAS", "EMP_NAME"));
+        check("explicit ctas table edge", hasRel(ds, "SRC.EMP", "TGT.EMP_CTAS", null));
+
+        Model.Table emp = ds.table("SRC.EMP");
+        check("alter add column exists", emp != null && emp.col("EMAIL") != null
+                && emp.col("EMAIL").type.contains("VARCHAR"));
+        check("view sees added column", hasCol(ds, "SRC.EMP", "EMAIL", "TGT.V_EMP", "EMAIL")
+                && hasCol(ds, "SRC.EMP", "ID", "TGT.V_EMP", "ID"));
+        check("alter multiple add", emp != null && emp.col("PHONE") != null && emp.col("ADDR") != null
+                && !emp.col("PHONE").nullable);
+
+        // LIKE 源表未定义：登记目标表与边、标未解析，不编造列
+        Model.Dataset ds2 = new Model.Dataset();
+        ds2.id = "batch2-like-unresolved";
+        new Db2LookParser("CREATE TABLE TGT.ORPHAN LIKE NOPE.MISSING;", ds2).parse();
+        Model.Table orphan = ds2.table("TGT.ORPHAN");
+        check("like unresolved source placeholder", orphan != null && orphan.columns.isEmpty()
+                && hasRel(ds2, "NOPE.MISSING", "TGT.ORPHAN", "LIKE") && ds2.unresolvedRefs >= 1);
     }
 
     private static int count(Model.Dataset ds, String type) {
